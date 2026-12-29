@@ -1,0 +1,23 @@
+# Dependencies and build output
+node_modules/
+.next/
+out/
+build/
+*.tsbuildinfo
+next-env.d.ts
+
+# Local environment files
+.env*
+!.env.example
+
+# Local cargo records and conversations
+data/*.json
+!data/*.example.json
+
+# Logs and local tooling
+*.log
+npm-debug.log*
+.vercel/
+.DS_Store
+Thumbs.db
+coverage/

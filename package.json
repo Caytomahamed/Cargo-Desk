@@ -1,0 +1,28 @@
+{
+  "name": "cargo-agent",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "start": "next dev --hostname 127.0.0.1",
+    "dashboard": "next dev --hostname 127.0.0.1",
+    "build": "next build",
+    "dashboard:legacy": "node --experimental-strip-types dashboard.ts",
+    "test": "node --experimental-strip-types --test tests/dashboard.test.ts tests/actions.test.ts tests/arrivals.test.ts tests/workflow.test.ts tests/demo.test.ts tests/driver-selection.test.ts",
+    "typecheck": "tsc --noEmit",
+    "seed:demo": "node --experimental-strip-types agent/seed-demo.ts",
+    "seed:flow": "node --experimental-strip-types agent/seed-flow.ts"
+  },
+  "dependencies": {
+    "@openrouter/ai-sdk-provider": "^3.1.0",
+    "ai": "^7.1.21",
+    "next": "^16.5.3",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "typescript": "^7.1.2"
+  }
+}
