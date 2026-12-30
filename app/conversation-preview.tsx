@@ -3,9 +3,12 @@
 import { useEffect, useRef, useState } from 'react';
 import { shipmentKey } from '../agent/shipments';
 import { driverJobsFor, inboxSlots } from './inbox-order';
+import { deliveryLabel } from '../agent/combined-delivery';
+import { feeLine, formatAmount } from '../agent/payments';
+import DriverPerformance from './driver-performance';
 
 type Props = {
-  role: 'customer' | 'driver'; people: any[]; person: any; shipments: any[]; activity: any[];
+  role: 'customer' | 'driver'; people: any[]; customers: any[]; drivers: any[]; person: any; shipments: any[]; activity: any[];
   select: (id: string) => void; exit: () => void; busy: boolean;
   respond: (action: string, id: string, answer: string) => void;
 };
@@ -16,29 +19,39 @@ function MessageText({ text }: { text: string }) {
     ? <strong className="handover-code" key={i}>{part.slice(1,-1)}</strong> : part)}</>;
 }
 
-export default function ConversationPreview({ role, people, person, shipments, activity, select, exit, busy, respond }: Props) {
+export default function ConversationPreview({ role, people, customers, drivers, person, shipments, activity, select, exit, busy, respond }: Props) {
   const historyRef = useRef<HTMLDivElement>(null);
   function initialSlots() { return inboxSlots(people, person?.id, role); }
   const [slotIds, setSlotIds] = useState<string[]>(initialSlots);
   useEffect(() => { if (!slotIds.length && people.length) setSlotIds(initialSlots()); }, [people, slotIds.length]);
   const assigned = role === 'driver' ? driverJobsFor(shipments, person?.id) : shipments.filter(s => s.customerId === person?.id);
-  const isPending = (s: any) => role === 'customer' ? ['notified','delivery_time','delivery_confirm','waiting_driver'].includes(s.status) ||
-    (s.status === 'time_agreement' && !s.agreement?.customerAccepted)
-    : ['offered','time_agreement'].includes(s.status) && s.driver === person?.id && !s.agreement?.driverAccepted;
+  const isPending = (s: any) => role === 'customer'
+    ? ['notified','combine_choice','offered','delivery_time'].includes(s.status)
+    : s.status === 'offered' && s.driver === person?.id;
   const pending = assigned.filter(isPending);
   const visiblePeople = slotIds.map(id => people.find(p => p.id === id)).filter(Boolean);
   function needsReply(p: any) {
     return shipments.some(s => role === 'customer'
-      ? s.customerId === p.id && (['notified','delivery_time','delivery_confirm','waiting_driver'].includes(s.status) ||
-        (s.status === 'time_agreement' && !s.agreement?.customerAccepted))
-      : s.driver === p.id && ['offered','time_agreement'].includes(s.status) && !s.agreement?.driverAccepted);
+      ? s.customerId === p.id && ['notified','combine_choice','offered','delivery_time'].includes(s.status)
+      : s.driver === p.id && s.status === 'offered');
   }
   const messages: Message[] = [];
-  const answerLabels: Record<string,string> = { pickup:'Pickup', delivery:'Delivery', yes:'Yes, deliver', no:'No, pickup' };
+  const answerLabels: Record<string,string> = {
+    pickup:'Soo qaadasho', delivery:'Gaarsiin', yes:'Yes, deliver', no:'No, pickup',
+    accept_offer:'Accept offer', another_driver:'Another driver', reject:'Reject',
+  };
   for (const entry of [...activity].reverse()) {
     if (!assigned.some(s => shipmentKey(s) === entry.id)) continue;
-    if (role === 'customer' && ['reply','choice','confirm_delivery'].includes(entry.action) && entry.message)
-      messages.push({ text: answerLabels[entry.message] ?? entry.message, outgoing:false, time:entry.time, shipment:entry.id });
+    if (role === 'customer' && ['reply','choice','confirm_delivery','accept_offer','another_driver','delivery_time'].includes(entry.action) && entry.message) {
+      const text = entry.action === 'delivery_time' ? `Waqtiga: ${new Date(entry.message).toLocaleString()}`
+        : answerLabels[entry.action] ?? entry.message;
+      messages.push({ text, outgoing:false, time:entry.time, shipment:entry.id });
+    }
+    if (role === 'driver' && ['driver_price','driver'].includes(entry.action) && entry.message) {
+      const text = entry.action === 'driver_price' ? `Qiimaha: ${Number(entry.message).toLocaleString('en-US')} SOS`
+        : answerLabels[entry.message] ?? entry.message;
+      messages.push({ text, outgoing:false, time:entry.time, shipment:entry.id });
+    }
     if (entry.action === role + '_chat' && entry.message)
       messages.push({ text:entry.message, outgoing:false, time:entry.time, shipment:entry.id });
     for (const event of entry.events ?? []) {
@@ -51,15 +64,33 @@ export default function ConversationPreview({ role, people, person, shipments, a
       } catch { /* Older activity may not contain a message. */ }
     }
   }
-  // A seeded or older pending offer may have no chat history yet.
+  // A seeded or older pending offer may have no chat history yet. Mirrors telegram.mjs's prompt() wording.
   for (const s of pending) {
-    if (!messages.some(m => m.outgoing && m.shipment === shipmentKey(s)))
-      messages.push({ shipment:shipmentKey(s), outgoing:true, time:s.statusSince ?? s.createdAt ?? '',
-        text:role === 'driver' ? `${s.item} · ${s.kg} kg · Delivery $${s.deliveryPrice ?? '—'}. Ma aqbashay?`
-          : s.status === 'delivery_time' ? 'Fadlan dooro taariikhda iyo waqtiga gaarsiinta.'
-          : s.status === 'delivery_confirm' ? `Waqtiga: ${s.deliveryTime}. Wadarta: $${s.quotedTotal}. Ma hubtaa?`
-          : s.status === 'waiting_driver' ? 'Darawalladu hadda way mashquulsan yihiin. Fadlan sug, waan ku soo ogeysiin doonaa.'
-          : `${s.item} waa soo gaartay. Pickup mise delivery?` });
+    if (messages.some(m => m.outgoing && m.shipment === shipmentKey(s))) continue;
+    const id = shipmentKey(s), t = `Rarka ${id} (${s.item})`, price = Number(s.deliveryPrice || 0);
+    let text: string;
+    if (role === 'driver') {
+      const customer = customers.find(c => c.id === s.customerId);
+      text = customer
+        ? `Dalab: ${id}, ${s.item}, ${s.kg} kg, ${customer.area ?? '—'}. Macmiil: ${customer.name}, ${customer.phone}. Qor: qiime, waqti (tusaale: 3, 15:00).`
+        : `${s.item} · ${s.kg} kg. Fadlan qor qiimaha aad ku heshiiyay.`;
+    } else if (s.status === 'delivery_time') {
+      text = t + ': dooro waqtiga, ama qor sidan: 2026-12-30 15:00';
+    } else if (s.status === 'offered' && price > 0) {
+      text = `${t}: Darawalku wuxuu ku heshiiyay qiimaha ${formatAmount(price)} SOS. Ma aqbashaa?`;
+    } else if (s.status === 'offered') {
+      const driver = drivers.find(d => d.id === s.driver);
+      text = driver
+        ? `Darawal: ${driver.name}, ${driver.phone}, ${driver.vehicle}, taargo ${driver.plate}, ilaa ${driver.maxKg} kg. Wac oo ku heshiiya qiimaha iyo waqti.`
+        : 'Darawalka ayaa kuu soo baxay. Sug qiimaha uu soo dirayo.';
+    } else if (s.status === 'pickup') {
+      text = `${t}: Ready for pickup. ${feeLine(s, shipments)}. Xafiiska ayaa xaqiijinaya lacagta.`;
+    } else if (s.status === 'handover') {
+      text = `${t}: Ready for pickup. Xafiiska ka qaado, koodhkaaga: ${s.handoverCode}.`;
+    } else {
+      text = 'Dooro: Soo qaadasho ama Gaarsiin.';
+    }
+    messages.push({ shipment:id, outgoing:true, time:s.statusSince ?? s.createdAt ?? '', text });
   }
   const lastOutgoing = new Map<string,number>();
   messages.forEach((m,i) => { if (m.outgoing) lastOutgoing.set(m.shipment,i); });
@@ -67,25 +98,33 @@ export default function ConversationPreview({ role, people, person, shipments, a
 
   function buttons(s: any) {
     const id = shipmentKey(s);
-    const suggest = <form className="time-suggest" onSubmit={e => {
-      e.preventDefault(); const value = new FormData(e.currentTarget).get('time') as string;
-      const date = new Date(value); if (Number.isFinite(date.getTime())) respond('time_suggest',id,date.toISOString());
-    }}><label>Suggest another time<input type="datetime-local" name="time" required /></label><button disabled={busy}>Suggest</button></form>;
-    if (s.agreement && ['offered','time_agreement'].includes(s.status)) return <>
-      <button disabled={busy} onClick={() => respond('time_accept',id,'accept')}>Accept time</button>
-      {role === 'driver' && <button className="secondary" disabled={busy} onClick={() => respond('driver',id,'reject')}>Reject job</button>}{role === 'customer' && suggest}</>;
-    if (role === 'driver') return <><button disabled={busy} onClick={() => respond('driver',id,'accept')}>Accept</button>
-      <button className="secondary" disabled={busy} onClick={() => respond('driver',id,'reject')}>Reject</button></>;
-    if (s.status === 'delivery_time') return <>
-      <form className="time-suggest" onSubmit={e => { e.preventDefault(); const date = new Date(new FormData(e.currentTarget).get('time') as string);
-        if (Number.isFinite(date.getTime())) respond('delivery_time',id,date.toISOString()); }}>
-        <label>Custom date and time<input type="datetime-local" name="time" required /></label><button disabled={busy}>Propose</button></form></>;
-    if (s.status === 'waiting_driver') return <><button disabled={busy} onClick={() => respond('reschedule',id,'time')}>Dooro waqti kale</button>
-      <button className="secondary" disabled={busy} onClick={() => respond('reschedule',id,'pickup')}>Pickup</button></>;
-    if (s.status === 'delivery_confirm') return <><button disabled={busy} onClick={() => respond('confirm_delivery',id,'yes')}>Yes, deliver</button>
-      <button className="secondary" disabled={busy} onClick={() => respond('confirm_delivery',id,'no')}>No, pickup</button></>;
-    return <><button disabled={busy} onClick={() => respond('choice',id,'pickup')}>Pickup</button>
-      <button className="secondary" disabled={busy} onClick={() => respond('choice',id,'delivery')}>Delivery</button></>;
+    if (role === 'customer') {
+      if (s.status === 'combine_choice') return <><button disabled={busy} onClick={() => respond('combine_choice',id,'yes')}>Haa, wada keen</button>
+        <button className="secondary" disabled={busy} onClick={() => respond('combine_choice',id,'no')}>Maya, kala saar</button></>;
+      if (s.status === 'offered') return <>
+        {Number(s.deliveryPrice) > 0
+          ? <button disabled={busy} onClick={() => respond('accept_offer',id,'accept')}>Accept offer</button>
+          : <span className="muted">Waiting for the driver to enter a price.</span>}
+        <button className="secondary" disabled={busy} onClick={() => respond('another_driver',id,'another')}>Another driver</button></>;
+      if (s.status === 'delivery_time') return <form className="time-suggest" onSubmit={e => {
+        e.preventDefault(); const value = new FormData(e.currentTarget).get('time') as string;
+        const date = new Date(value); if (Number.isFinite(date.getTime())) respond('delivery_time',id,date.toISOString());
+      }}><label>Delivery date and time<input type="datetime-local" name="time" required /></label><button disabled={busy}>Set delivery time</button></form>;
+      if (s.status === 'notified') return <><button disabled={busy} onClick={() => respond('choice',id,'pickup')}>Soo qaadasho</button>
+        <button className="secondary" disabled={busy} onClick={() => respond('choice',id,'delivery')}>Gaarsiin</button></>;
+      return null;
+    }
+    if (s.status === 'offered' && s.driver === person?.id) {
+      return <>
+        {!(Number(s.deliveryPrice) > 0) && <form className="time-suggest" onSubmit={e => {
+          e.preventDefault(); const value = new FormData(e.currentTarget).get('price') as string;
+          if (value.trim()) respond('driver_price',id,value.trim());
+        }}><label>Agreed price (SOS)<input type="number" name="price" min="1" step="any" required /></label><button disabled={busy}>Send price</button></form>}
+        {Number(s.deliveryPrice) > 0 && <p className="muted">Price sent: {Number(s.deliveryPrice).toLocaleString('en-US')} SOS. Waiting for the customer.</p>}
+        <button className="secondary" disabled={busy} onClick={() => respond('driver',id,'reject')}>Reject</button>
+      </>;
+    }
+    return null;
   }
   return <>
     <div className="view-heading"><div><p className="eyebrow">Conversation workspace</p>
@@ -99,18 +138,20 @@ export default function ConversationPreview({ role, people, person, shipments, a
       {!visiblePeople.length && <p className="muted">No conversations available.</p>}
     </div><div className="chat-panel"><header className="chat-header"><span className="avatar">{(person?.name || '?').slice(0,1).toUpperCase()}</span>
       <div><strong>{person?.name || 'Select a record'}{role === 'driver' && person ? ` · ${person.id}` : ''}</strong><small>{person?.phone || 'No phone'}</small></div></header>
+      {role === 'driver' && person && <DriverPerformance driverId={person.id} shipments={shipments} />}
       {role === 'driver' && assigned.length > 0 && <div className="driver-jobs" aria-label="Driver jobs">
-        {assigned.map(s => <div className="driver-job" key={shipmentKey(s)}><strong>{shipmentKey(s)} · {s.item}</strong>
+        {assigned.map(s => <div className="driver-job" key={shipmentKey(s)}><strong>{s.deliveryId ?? shipmentKey(s)} · {s.item}</strong>
+          {s.combinedShipmentIds && <pre>{deliveryLabel(s,shipments)}</pre>}
           <small>{(s.rejectedDrivers ?? []).includes(person?.id) ? 'Rejected' : s.status}{s.deliveryTime ? ` · ${s.deliveryTime}` : ''}</small></div>)}
       </div>}
       <div className="chat-history" ref={historyRef}><span className="chat-date">Conversation</span>
-        {role === 'customer' && assigned.filter(s => ['delivered','collected'].includes(s.status)).map(s => <div className="agreement-summary" key={'rating-' + shipmentKey(s)}>
+        {role === 'customer' && assigned.filter(s => !s.combinedOwner && ['delivered','collected'].includes(s.status) && !lastOutgoing.has(shipmentKey(s))).map(s => <div className="agreement-summary" key={'rating-' + shipmentKey(s)}>
           <strong>{shipmentKey(s)} · Order rating</strong>{s.rating != null ? <small>Rated {s.rating}/5</small> : <>
             <small>How was your order?</small><div className="quick-replies">{[1,2,3,4,5].map(n => <button key={n} disabled={busy}
               onClick={() => respond('rate_delivery',shipmentKey(s),String(n))}>{n}</button>)}</div></>}</div>)}
         {assigned.filter(s => (role === 'driver'
           ? s.driver === person?.id && s.status === 'assigned' && s.officePickupCode
-          : s.paid && s.customerId === person?.id && ['handover','picked_up'].includes(s.status) && s.handoverCode)).map(s =>
+          : ['handover','picked_up'].includes(s.status) && s.handoverCode && !s.combinedOwner)).map(s =>
           <div className="agreement-summary" key={'code-' + shipmentKey(s)}>
             <small>{shipmentKey(s)} · {s.item}</small>
             <strong>{role === 'driver' ? 'Driver’s office code' : 'Customer handover code'}</strong>
@@ -121,24 +162,18 @@ export default function ConversationPreview({ role, people, person, shipments, a
           className="detail-action-form" onSubmit={e => { e.preventDefault(); const code = new FormData(e.currentTarget).get('code') as string;
             respond('driver_complete',shipmentKey(s),code); }}><strong>{shipmentKey(s)} · {s.item}</strong>
           <label>Customer’s handover code<input name="code" inputMode="numeric" required /></label>
-          <small>Ask the customer for their handover code after delivering {shipmentKey(s)}.</small>
+          <small>Ask the customer for their handover code after delivering {shipmentKey(s)}. The customer pays the agreed price directly to you on delivery.</small>
           <button disabled={busy}>Done</button></form>)}
-        {assigned.filter(s => s.agreement && ['offered','time_agreement','time_problem','assigned'].includes(s.status)).map(s => <div className="agreement-summary" key={shipmentKey(s)}>
-          <strong>{shipmentKey(s)} · {new Date(s.agreement.time).toLocaleString()}</strong>
-          <small>Proposed by {s.agreement.proposedBy} · Waiting for {[
-            !s.agreement.customerAccepted && 'customer', !s.agreement.driverAccepted && 'driver'
-          ].filter(Boolean).join(' and ') || 'confirmation'}</small>
-          {pending.some(p => shipmentKey(p) === shipmentKey(s)) && ['offered','time_agreement'].includes(s.status) && <div className="quick-replies">{buttons(s)}</div>}
-        </div>)}
         {messages.length ? messages.map((m,i) => {
           const action = pending.find(s => shipmentKey(s) === m.shipment && lastOutgoing.get(m.shipment) === i);
+          const controls = action ? buttons(action) : null;
           return <div key={i} className={'bubble ' + (m.outgoing ? 'from-office' : 'from-person')}>
             <div><MessageText text={m.text} /></div>{m.time && <time>{new Date(m.time).toLocaleTimeString([], { hour:'2-digit', minute:'2-digit' })}</time>}
-            {action && !action.agreement && <div className="quick-replies">{buttons(action)}</div>}
+            {controls && <div className="quick-replies">{controls}</div>}
           </div>;
         }) : <p className="chat-empty">No simulated messages yet.</p>}
-        {role === 'customer' && assigned.filter(s => ['offered','waiting_driver'].includes(s.status)).map(s =>
-          <p className="chat-date" key={shipmentKey(s)}>{s.item} · Waiting for driver acceptance</p>)}
+        {role === 'customer' && assigned.filter(s => s.status === 'waiting_driver').map(s =>
+          <p className="chat-date" key={shipmentKey(s)}>{s.item} · Waiting for a free driver</p>)}
       </div>
       <div className="chat-footer">Local preview · Messages are simulated</div>
     </div></div>

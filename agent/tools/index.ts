@@ -1,17 +1,20 @@
 import { load, save, text } from "../memory/store.ts";
 import { shipmentKey, changeShipment } from '../shipments.ts';
-import { checkDriverTime } from '../delivery-agreement.ts';
+import { deliveryLoad } from '../combined-delivery.ts';
+import { offerDurations } from '../offer-timing.ts';
+import { fulfillmentOf } from '../payments.ts';
+import { findFreeSuitableDriver, requiredVehicle } from '../driver-matching.ts';
 type Args = Record<string, string>;
 const tool = (name: string, description: string, keys: string[], run: (a: Args) => unknown) => ({
   run,
   spec: { name, description, input_schema: { type: "object",
     properties: Object.fromEntries(keys.map((k) => [k, { type: "string" }])), required: keys } },
 });
-function update(id: string, change: Record<string, unknown>) {
+function update(id: string, change: Record<string, unknown>, reason?: string) {
   const all = load("shipments.json");
   const s = all.find((x: any) => shipmentKey(x) === id);
   if (!s) return "No such customer";
-  changeShipment(s, change, change.status === 'offered' ? 'A suitable free driver was offered the shipment' : undefined);
+  changeShipment(s, change, reason);
   save("shipments.json", all);
   return s;
 }
@@ -22,28 +25,33 @@ export const tools = [
     return { customer: load('customers.json').find((c: any) => c.id === customerId), shipment,
       memory: load('memory.json')[customerId] ?? [] };
   }),
-  tool("read_cargo_rules", "Office and payment rules", [], () => text("cargo-rules.md")),
+  tool("read_cargo_rules", "Office and delivery rules", [], () => text("cargo-rules.md")),
   tool("send_message", "Message a customer or driver", ["to", "message"], ({ to, message }) => {
     console.log(`\n  [to ${to}] ${message}`);
     return "sent";
   }),
-  tool("set_choice", "choice is pickup or delivery", ["id", "choice"], ({ id, choice }) =>
-    ["pickup", "delivery"].includes(choice) ? update(id, { status: choice === 'delivery' ? 'delivery_time' : 'pickup' }) : "Invalid choice"),
-  tool("offer_driver", "Pick a free driver for a delivery", ["id"], ({ id }) => {
-    const s = load("shipments.json").find((x: any) => shipmentKey(x) === id);
-    if (s?.status !== "delivery" || !s.deliveryTime || !s.deliveryConfirmed) return "Customer has not confirmed a delivery time and price";
+  tool("set_choice", "choice is pickup or delivery", ["id", "choice"], ({ id, choice }) => {
+    if (!["pickup", "delivery"].includes(choice)) return "Invalid choice";
+    return update(id, { fulfillment: choice, status: choice === 'delivery' ? 'delivery' : 'pickup' });
+  }),
+  tool("offer_driver", "Pick a free suitable driver for a delivery: up to 10 kg needs a motorcycle, over 10 kg needs a car with enough maxKg", ["id"], ({ id }) => {
+    const rows = load("shipments.json");
+    const s = rows.find((x: any) => shipmentKey(x) === id);
+    if (!s) return "No such shipment";
+    if (fulfillmentOf(s) === 'pickup') return "Pickup shipment: no driver is ever assigned.";
+    if (!['delivery','waiting_driver','driver_problem','notified','grouped'].includes(s.status))
+      return "A driver is already offered or assigned.";
+    const info = deliveryLoad(s, rows);
     const drivers = load("drivers.json");
-    const d = drivers.find((x: any) => {
-      if (!x.free || x.maxKg < s.kg || (s.rejectedDrivers ?? []).includes(x.id)) return false;
-      try { if (s.agreement) checkDriverTime(load('shipments.json'), id, x.id, s.agreement.time); }
-      catch { return false; }
-      return true;
-    });
-    if (!d) return "No free driver. Offer pickup or waiting, and ask_staff.";
+    const d = findFreeSuitableDriver(drivers, info.kg, s.rejectedDrivers ?? []);
+    if (!d) return `No free ${requiredVehicle(info.kg)} driver for ${info.kg} kg. The shipment waits for a free driver.`;
     d.free = false;
     save('drivers.json', drivers);
-    update(id, { status: "offered", driver: d.id, deliveryPrice: d.price });
-    return { driver: d.id, deliveryPrice: d.price, shipmentFee: s.fee, total: s.fee + d.price };
+    for (const field of ['deliveryPrice','driverPriceAt','offerAcceptedAt','driverWaitSince','driverWaitUntil','problemReason','problemStep']) delete s[field];
+    delete s.deliveryTime; delete s.proposedDeliveryTime; delete s.agreement; delete s.deliveryConfirmed;
+    update(id, { status: "offered", driver: d.id, offerExpiresAt: new Date(Date.now() + offerDurations().offer).toISOString(),
+      offerAttempts: (s.offerAttempts ?? 0) + 1 }, `Offered to ${d.name}`);
+    return { driver: d.id, name: d.name, phone: d.phone, vehicle: d.vehicle, plate: d.plate, maxKg: d.maxKg };
   }),
   tool("save_memory", "Remember a fact about a customer", ["id", "fact"], ({ id, fact }) => {
     const m = load("memory.json");

@@ -4,14 +4,17 @@ import { useEffect, useRef, useState, type FormEvent } from 'react';
 import ConversationPreview from './conversation-preview';
 import ShipmentWorkspace from './shipment-workspace';
 import CargoInsights from './cargo-insights';
+import LocationsWorkspace from './locations-workspace';
+import AgentActivity from './agent-activity';
 import { inboxSlots } from './inbox-order';
+import { driverStats } from '../agent/driver-stats';
 
 const forms = {
-  customers: [['name','Name'],['phone','Phone'],['area','Area'],['item','Item'],['kg','Kg'],['fee','Fee ($)']],
-  drivers: [['name','Name'],['phone','Phone'],['vehicle','Vehicle'],['plate','Plate'],['maxKg','Maximum kg'],['price','Price ($)']],
+  customers: [['name','Name'],['phone','Phone'],['area','Area'],['item','Item'],['kg','Kg'],['shipment_fee','Shipment fee (SOS)'],['delivery_fee','Delivery fee (SOS)']],
+  drivers: [['name','Name'],['phone','Phone'],['vehicle','Vehicle (Motorcycle for up to 10 kg, Car above 10 kg)'],['plate','Plate'],['maxKg','Maximum kg the vehicle can carry']],
 };
 type Kind = keyof typeof forms;
-const numeric = new Set(['kg','fee','maxKg','price']);
+const numeric = new Set(['kg','shipment_fee','delivery_fee','maxKg']);
 type Records = { customers: any[]; drivers: any[]; shipments: any[]; locations: any[] };
 type View = 'staff' | 'customer' | 'driver';
 const staffTabs = ['Overview', 'Cargo assistant', 'Customers', 'Drivers', 'Locations', 'Shipments', 'Agent activity'] as const;
@@ -22,14 +25,17 @@ export default function Dashboard() {
   const [activity, setActivity] = useState<any[]>([]);
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState(false);
-  const [testTiming, setTestTiming] = useState(false);
+  const [timing, setTiming] = useState({ offerMinutes: 5, waitingMinutes: 5, reminderMinutes: 2, staffAlertMinutes: 2 });
   const [view, setView] = useState<View>('staff');
   const [tab, setTab] = useState<StaffTab>('Overview');
-  const [selected, setSelected] = useState('');
+  const [inboxPerson, setInboxPerson] = useState('');
+  const [shipmentLocation, setShipmentLocation] = useState('all');
+  const [shipmentFocus, setShipmentFocus] = useState<string | null>(null);
   const [directorySearch, setDirectorySearch] = useState('');
   const resetDialog = useRef<HTMLDialogElement>(null);
   const [resetError, setResetError] = useState('');
   function openReset() { setResetError(''); resetDialog.current?.showModal(); }
+  function openInbox(role: 'customer' | 'driver', id: string) { setView(role); setInboxPerson(id); setNotice(''); }
   async function resetDemo() {
     setBusy(true); setResetError('');
     try {
@@ -41,7 +47,6 @@ export default function Dashboard() {
   }
   const mainLocations = (records?.locations ?? []).filter(l => ['main office','central warehouse'].includes(l.name.trim().toLowerCase()));
   const matchesDirectory = (p: any) => `${p.name ?? ''} ${p.phone ?? ''} ${p.plate ?? ''}`.toLowerCase().includes(directorySearch.trim().toLowerCase());
-  function openInbox(role: 'customer' | 'driver', id: string) { setView(role); setSelected(id); setNotice(''); }
   async function refresh() {
     const r = await fetch('/api/records', { cache: 'no-store' });
     if (!r.ok) throw new Error('Could not load records');
@@ -62,21 +67,28 @@ export default function Dashboard() {
   }
   useEffect(() => {
     refresh().catch(e => setNotice(e.message));
-    void fetch('/api/settings').then(r => r.json()).then(s => setTestTiming(s.testMode === true)).catch(() => {});
+    void fetch('/api/settings').then(r => r.json()).then(s => {
+      if (Number(s.offerMinutes) > 0 && Number(s.waitingMinutes) > 0 && Number(s.reminderMinutes) > 0 && Number(s.staffAlertMinutes) > 0)
+        setTiming({ offerMinutes: Number(s.offerMinutes), waitingMinutes: Number(s.waitingMinutes), reminderMinutes: Number(s.reminderMinutes), staffAlertMinutes: Number(s.staffAlertMinutes) });
+    }).catch(() => {});
     const timer = setInterval(() => { void refresh().catch(() => {}); }, 5000);
     return () => clearInterval(timer);
   }, []);
-  async function changeTiming(testMode: boolean) {
+  async function saveTiming(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const f = new FormData(e.currentTarget);
+    const next = { offerMinutes: Number(f.get('offerMinutes')), waitingMinutes: Number(f.get('waitingMinutes')),
+      reminderMinutes: Number(f.get('reminderMinutes')), staffAlertMinutes: Number(f.get('staffAlertMinutes')) };
+    setBusy(true);
     try {
-      const r = await fetch('/api/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({testMode})});
-      if (!r.ok) throw new Error('Could not save timing setting');
-      setTestTiming((await r.json()).testMode);
-    } catch (e) { setNotice(e instanceof Error ? e.message : 'Could not save setting'); }
+      const r = await fetch('/api/settings',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(next)});
+      const result = await r.json();
+      if (!r.ok) throw new Error(result.error || 'Could not save timing settings');
+      setTiming({ offerMinutes: result.offerMinutes, waitingMinutes: result.waitingMinutes, reminderMinutes: result.reminderMinutes, staffAlertMinutes: result.staffAlertMinutes });
+      setNotice('Timing settings saved.');
+    } catch (e) { setNotice(e instanceof Error ? e.message : 'Could not save timing settings'); }
+    finally { setBusy(false); }
   }
-  useEffect(() => {
-    if (view === 'driver' && !selected && records?.drivers.length)
-      setSelected(inboxSlots(records.drivers, undefined, 'driver')[0]);
-  }, [view, selected, records]);
   async function createShipment(data: Record<string,unknown>) {
     setBusy(true);
     try {
@@ -102,66 +114,83 @@ export default function Dashboard() {
     finally { setBusy(false); }
   }
   const people = view === 'customer' ? records?.customers ?? [] : records?.drivers ?? [];
-  const person = view === 'driver' ? people.find(p => p.id === selected) : people.find(p => p.id === selected) ?? people.find(p => records?.shipments.some(s =>
-    view === 'customer' ? s.customerId === p.id && ['notified','delivery_confirm'].includes(s.status)
+  const defaultPerson = people.find(p => records?.shipments.some(s =>
+    view === 'customer'
+      ? s.customerId === p.id && ['notified','combine_choice','offered','delivery_time'].includes(s.status)
       : s.driver === p.id && s.status === 'offered')) ?? people[0];
+  const person = people.find(p => p.id === inboxPerson) ?? defaultPerson;
   return <div className="shell"><aside className="sidebar"><div className="brand">Cargo Desk</div><p className="muted">Local dashboard</p>
     <nav aria-label="Dashboard views">{(['staff','customer','driver'] as View[]).map(role => <button key={role}
       className={view === role ? 'active' : ''} aria-current={view === role ? 'page' : undefined}
-      onClick={() => { if (view !== role) { setView(role); setSelected(''); } }}>{role[0].toUpperCase() + role.slice(1)} view</button>)}</nav>
+      onClick={() => { setView(role); setInboxPerson(''); setNotice(''); }}>{role[0].toUpperCase() + role.slice(1)} view</button>)}</nav>
     {view === 'staff' && <nav className="staff-tabs" aria-label="Staff workspace tabs"><span>Staff workspace</span>
       {staffTabs.map(t => <button key={t} className={tab === t ? 'active' : ''} aria-current={tab === t ? 'page' : undefined}
-        onClick={() => { setTab(t); setNotice(''); setDirectorySearch(''); }}>{t}</button>)}</nav>}
+        onClick={() => { setTab(t); setNotice(''); setDirectorySearch(''); setShipmentLocation('all'); setShipmentFocus(null); }}>{t}</button>)}</nav>}
   </aside><main>
     {notice && <p className={'notice ' + (view !== 'staff' ? 'toast-notice' : '')} role="status">{notice}</p>}
-    {view === 'staff' ? <>{tab !== 'Shipments' && <div className="view-heading"><div><p className="eyebrow">Staff workspace</p><h1>{tab === 'Overview' ? 'Cargo staff dashboard' : tab}</h1><p className="muted">{tab === 'Overview' ? 'Manage arrivals, drivers and agent activity.' : 'Manage ' + tab.toLowerCase() + ' from this tab.'}</p></div>
-      <span className="status-pill">Local demo</span></div>}
+    {view === 'staff' ? <>
+      {tab !== 'Shipments' && <div className="view-heading"><div><p className="eyebrow">Staff workspace</p><h1>{tab === 'Overview' ? 'Cargo staff dashboard' : tab}</h1><p className="muted">{tab === 'Overview' ? 'Manage arrivals, drivers and agent activity.' : 'Manage ' + tab.toLowerCase() + ' from this tab.'}</p></div>
+        <span className="status-pill">Local demo</span></div>}
       {tab === 'Overview' && <><div className="stats"><div><small>Customers</small><strong>{records?.customers.length ?? '—'}</strong></div>
         <div><small>Drivers available</small><strong>{records?.drivers.filter(d => d.free).length ?? '—'}</strong></div>
         <div><small>Awaiting approval</small><strong>{records?.shipments.filter(s => s.status === 'arrived').length ?? '—'}</strong></div></div>
       <section><h2>Workspace sections</h2><div className="quick-links">{staffTabs.slice(1).map(t => <button className="quick-link" key={t} onClick={() => setTab(t)}><strong>{t}</strong><span>Open section →</span></button>)}</div></section>
       <section><h2>Demo data</h2><p className="muted">Restore the sample shipment workflow for testing.</p><button className="secondary" onClick={openReset}>Reset demo data</button></section>
-      <section><h2>Timing settings</h2><label><input type="checkbox" checked={testTiming} onChange={e => void changeTiming(e.target.checked)} /> Fast testing</label>
-        <p className="muted">{testTiming ? 'Offers: 1 minute · Waiting: 2 minutes' : 'Offers: 10 minutes · Waiting: 30 minutes'}. Applies to new deadlines.</p></section></>}
-    {tab === 'Cargo assistant' && <CargoInsights records={records} />}
-    {(['Customers','Drivers'] as StaffTab[]).includes(tab) && <div className="grid">{(Object.keys(forms) as Kind[]).filter(kind => kind === tab.toLowerCase()).map(kind => <section key={kind}>
-      <details className="add-panel"><summary className="button primary">+ Add {kind === 'customers' ? 'customer' : kind === 'drivers' ? 'driver' : 'location'}</summary>
-      <h2>{kind === 'customers' ? 'Add customer and shipment' : kind === 'drivers' ? 'Add driver' : 'Add location'}</h2>
-      <form onSubmit={e => submit(e, kind)}>{forms[kind].map(([key,label]) => <label key={key}>{label}
-        {key === 'type' ? <select name={key} required><option value="office">Office</option><option value="warehouse">Warehouse</option><option value="other">Other</option></select> : <input name={key} required type={numeric.has(key) ? 'number' : 'text'}
-          min={numeric.has(key) ? (key.toLowerCase().includes('kg') ? '0.01' : '0') : undefined} step={numeric.has(key) ? 'any' : undefined}/>
-        }</label>)}{kind === 'customers' && <><label>Arrival date<input name="arrivalDate" type="date" required /></label>
-        <label>Arrival location<select name="locationId" required defaultValue=""><option value="">Choose location</option>
-          {mainLocations.map(l => <option key={l.id} value={l.id}>{l.name} · {l.type}</option>)}</select></label></>}
-        <button disabled={busy}>Save {kind === 'customers' ? 'customer' : kind === 'drivers' ? 'driver' : 'location'}</button></form></details>
-    </section>)}</div>}
-    {tab === 'Shipments' && <ShipmentWorkspace shipments={records?.shipments ?? []} customers={records?.customers ?? []} drivers={records?.drivers ?? []}
-      locations={records?.locations ?? []} activity={activity} busy={busy} act={act} create={createShipment} openInbox={openInbox} openReset={openReset} />}
-    {tab === 'Locations' && <section><h2>Locations</h2>{mainLocations.map(l => <article className="shipment" key={l.id}>
-      <strong>{l.name}</strong><p>{l.type} · {l.hours}</p>
-      <form onSubmit={async e => { e.preventDefault(); const address = new FormData(e.currentTarget).get('address');
-        try { const r = await fetch('/api/records',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({id:l.id,address})});
-          if (!r.ok) throw new Error((await r.json()).error); await refresh(); setNotice('Address saved.');
-        } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not save address'); } }}>
-        <label>Address or directions<input name="address" defaultValue={l.address ?? ''} placeholder="Street, area or landmark" required maxLength={300} /></label>
-        <button className="secondary">Save address</button></form></article>)}</section>}
-    {tab === 'Agent activity' && <section><h2>Loop history</h2><p className="muted">Loop steps and simulated messages appear here.</p>
-      {activity.length ? activity.map((entry,i) => <article key={i} className="shipment"><strong>Customer {entry.id} · {entry.action}</strong>
-        <p className="muted">{entry.time}</p>{entry.events.map((event: any,j: number) => <pre key={j}>Step {event.step} · {event.kind} · {String(event.detail).replace(/\*\d{4}\*/g,'[code hidden]')}</pre>)}</article>) : <p>No actions yet.</p>}
-    </section>}
-    {tab === 'Customers' && <section><h2>Customer directory</h2><label>Search customers<input value={directorySearch} onChange={e => setDirectorySearch(e.target.value)} placeholder="Name or phone" /></label>
-      <div className="table-wrap"><table><thead><tr><th>Name</th><th>Phone</th><th>Area</th><th>Shipments</th><th>Action</th></tr></thead>
-      <tbody>{records?.customers.filter(matchesDirectory).map(c => <tr key={c.id}><td>{c.name}</td><td>{c.phone || 'Missing'}</td><td>{c.area || '—'}</td><td>{records.shipments.filter(s => s.customerId === c.id).length}</td>
-        <td><button className="secondary compact" onClick={() => openInbox('customer',c.id)}>Open inbox</button></td></tr>)}</tbody></table></div></section>}
-    {tab === 'Drivers' && <section><h2>Driver directory</h2><label>Search drivers<input value={directorySearch} onChange={e => setDirectorySearch(e.target.value)} placeholder="Name, phone or plate" /></label>
-      <div className="table-wrap"><table><thead><tr><th>Name</th><th>Phone</th><th>Vehicle</th><th>Plate</th><th>Capacity</th><th>Availability</th><th>Action</th></tr></thead>
-      <tbody>{records?.drivers.filter(matchesDirectory).map(d => <tr key={d.id}><td>{d.name || d.id}</td><td>{d.phone || 'Missing'}</td><td>{d.vehicle}</td><td>{d.plate || '—'}</td><td>{d.maxKg} kg</td>
-        <td><span className={'status-pill ' + (d.free ? '' : 'muted-pill')}>{d.free ? 'Free' : 'Busy'}</span></td><td><button className="secondary compact" onClick={() => openInbox('driver',d.id)}>Open inbox</button></td></tr>)}</tbody></table></div></section>}</> :
-    <ConversationPreview key={view} role={view} people={people} person={person} shipments={records?.shipments ?? []} activity={activity}
-      busy={busy} respond={(action,id,answer) => { void act(action,id,{answer, code:action === 'driver_complete' ? answer : undefined, role:view, actorId:person?.id}); }}
-      select={setSelected} exit={() => { setView('staff'); setSelected(''); }} />}
+      <section><h2>Timing settings</h2>
+        <form className="timing-form" onSubmit={saveTiming}>
+          <label>Driver agreement / offer limit (minutes)<input name="offerMinutes" type="number" min="0.1" max="1440" step="0.1" required value={timing.offerMinutes}
+            onChange={e => setTiming(t => ({ ...t, offerMinutes: Number(e.target.value) }))} /></label>
+          <label>No-driver waiting limit (minutes)<input name="waitingMinutes" type="number" min="0.1" max="1440" step="0.1" required value={timing.waitingMinutes}
+            onChange={e => setTiming(t => ({ ...t, waitingMinutes: Number(e.target.value) }))} /></label>
+          <label>Customer reminder after no choice (minutes)<input name="reminderMinutes" type="number" min="0.1" max="1440" step="0.1" required value={timing.reminderMinutes}
+            onChange={e => setTiming(t => ({ ...t, reminderMinutes: Number(e.target.value) }))} /></label>
+          <label>Staff alert after no reply to reminder (minutes)<input name="staffAlertMinutes" type="number" min="0.1" max="1440" step="0.1" required value={timing.staffAlertMinutes}
+            onChange={e => setTiming(t => ({ ...t, staffAlertMinutes: Number(e.target.value) }))} /></label>
+          <button disabled={busy}>Save timing</button>
+        </form>
+        <p className="muted">Offer and waiting limits default to 5 minutes; reminder and staff alert default to 2 minutes.</p></section></>}
+      {tab === 'Cargo assistant' && <CargoInsights records={records} />}
+      {(['Customers','Drivers'] as StaffTab[]).includes(tab) && <div className="grid">{(Object.keys(forms) as Kind[]).filter(kind => kind === tab.toLowerCase()).map(kind => <section key={kind}>
+        <details className="add-panel"><summary className="button primary">+ Add {kind === 'customers' ? 'customer' : kind === 'drivers' ? 'driver' : 'location'}</summary>
+        <h2>{kind === 'customers' ? 'Add customer and shipment' : kind === 'drivers' ? 'Add driver' : 'Add location'}</h2>
+        <form onSubmit={e => submit(e, kind)}>{forms[kind].map(([key,label]) => <label key={key}>{label}
+          {key === 'type' ? <select name={key} required><option value="office">Office</option><option value="warehouse">Warehouse</option><option value="other">Other</option></select> : <input name={key} required type={numeric.has(key) ? 'number' : 'text'}
+            placeholder={key === 'vehicle' ? 'Motorcycle or Car' : undefined}
+            min={numeric.has(key) ? (key.toLowerCase().includes('kg') ? '0.01' : '0') : undefined} step={numeric.has(key) ? 'any' : undefined}/>}
+          </label>)}{kind === 'customers' && <><label>Fulfillment<select name="fulfillment" required defaultValue="delivery"><option value="delivery">Delivery (paid)</option><option value="pickup">Pickup (shipment fee at office)</option></select></label>
+          <label>Arrival date<input name="arrivalDate" type="date" required /></label>
+          <label>Arrival location<select name="locationId" required defaultValue=""><option value="">Choose location</option>
+            {mainLocations.map(l => <option key={l.id} value={l.id}>{l.name} · {l.type}</option>)}</select></label></>}
+          <button disabled={busy}>Save {kind === 'customers' ? 'customer' : kind === 'drivers' ? 'driver' : 'location'}</button></form></details>
+      </section>)}</div>}
+      {tab === 'Shipments' && <ShipmentWorkspace shipments={records?.shipments ?? []} customers={records?.customers ?? []} drivers={records?.drivers ?? []}
+        locations={records?.locations ?? []} activity={activity} busy={busy} act={act} create={createShipment} openInbox={openInbox} openReset={openReset}
+        initialLocation={shipmentLocation} initialFocus={shipmentFocus} />}
+      {tab === 'Locations' && <LocationsWorkspace locations={mainLocations} shipments={records?.shipments ?? []}
+        onOpen={id => { setShipmentLocation(id); setShipmentFocus(null); setTab('Shipments'); }}
+        onSave={async (id,address) => {
+          try {
+            const r = await fetch('/api/records',{method:'PATCH',headers:{'content-type':'application/json'},body:JSON.stringify({id,address})});
+            if (!r.ok) throw new Error((await r.json()).error); await refresh(); setNotice('Address saved.');
+          } catch (error) { setNotice(error instanceof Error ? error.message : 'Could not save address'); }
+        }} />}
+      {tab === 'Agent activity' && <AgentActivity activity={activity} onShipment={id => {
+        setShipmentLocation('all'); setShipmentFocus(id); setTab('Shipments');
+      }} />}
+      {tab === 'Customers' && <section><h2>Customer directory</h2><label>Search customers<input value={directorySearch} onChange={e => setDirectorySearch(e.target.value)} placeholder="Name or phone" /></label>
+        <div className="table-wrap"><table><thead><tr><th>Name</th><th>Phone</th><th>Area</th><th>Shipments</th><th>Action</th></tr></thead>
+        <tbody>{records?.customers.filter(matchesDirectory).map(c => <tr key={c.id}><td>{c.name}</td><td>{c.phone || 'Missing'}</td><td>{c.area || '—'}</td><td>{records.shipments.filter(s => s.customerId === c.id).length}</td>
+          <td><button className="secondary compact" onClick={() => openInbox('customer',c.id)}>Open inbox</button></td></tr>)}</tbody></table></div></section>}
+      {tab === 'Drivers' && <section><h2>Driver directory</h2><label>Search drivers<input value={directorySearch} onChange={e => setDirectorySearch(e.target.value)} placeholder="Name, phone or plate" /></label>
+        <div className="table-wrap"><table><thead><tr><th>Name</th><th>Phone</th><th>Vehicle</th><th>Plate</th><th>Capacity</th><th>Rating</th><th>Deliveries</th><th>Availability</th><th>Action</th></tr></thead>
+        <tbody>{records?.drivers.filter(matchesDirectory).map(d => { const stats = driverStats(d.id,records.shipments); return <tr key={d.id}><td>{d.name || d.id}</td><td>{d.phone || 'Missing'}</td><td>{d.vehicle}</td><td>{d.plate || '—'}</td><td>{d.maxKg} kg</td>
+          <td>{stats.average == null ? '—' : `${stats.average.toFixed(1)} / 5`} <small>({stats.ratingCount})</small></td><td>{stats.deliveries}</td>
+          <td><span className={'status-pill ' + (d.free ? '' : 'muted-pill')}>{d.free ? 'Free' : 'Busy'}</span></td><td><button className="secondary compact" onClick={() => openInbox('driver',d.id)}>Open inbox</button></td></tr>; })}</tbody></table></div></section>}
+    </> : <ConversationPreview key={view} role={view} people={people} customers={records?.customers ?? []} drivers={records?.drivers ?? []} person={person} shipments={records?.shipments ?? []} activity={activity}
+      busy={busy} respond={(action,id,answer) => { void act(action,id,{ answer, code:action === 'driver_complete' ? answer : undefined, role:view, actorId:person?.id }); }}
+      select={setInboxPerson} exit={() => { setView('staff'); setInboxPerson(''); }} />}
     <dialog ref={resetDialog} className="timeline-dialog reset-dialog"><div className="dialog-heading"><div><p className="eyebrow">Testing tools</p><h2>Reset demo data?</h2></div></div>
-      <div className="reset-content"><p>This returns FLOW and TEST demo shipments to Expected at Central warehouse, clears their activity and frees demo drivers. FLOW customers and drivers are restored. Other records are kept.</p>
+      <div className="reset-content"><p>This restores 3 customers (Cali, Hodan, Faadumo), 3 motorcycle drivers (Cayto, Maxamed, Guuled), and 1 shipment each at the warehouse, ready for Advance then Approve. All other customers, drivers, shipments and activity are replaced.</p>
         {resetError && <p className="attention-note" role="alert">{resetError}</p>}
         <div className="actions"><button className="secondary" disabled={busy} onClick={() => resetDialog.current?.close()}>Cancel</button>
           <button disabled={busy} onClick={resetDemo}>{busy ? 'Restoring…' : 'Restore demo data'}</button></div></div>

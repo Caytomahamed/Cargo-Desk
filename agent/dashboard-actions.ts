@@ -1,10 +1,17 @@
 import { load, save } from './memory/store.ts';
 import { runAgent, type LoopEvent } from './loop.ts';
-import { tools } from './tools/index.ts';
 import { shipmentKey, changeShipment, shipmentStage } from './shipments.ts';
 import { randomInt } from 'node:crypto';
-import { futureTime, checkDriverTime, proposeTime } from './delivery-agreement.ts';
-import { offerDurations } from './offer-timing.ts';
+import { futureTime, checkDriverTime } from './delivery-agreement.ts';
+import { offerDurations, timingSettings } from './offer-timing.ts';
+import { deliveryLabel, deliveryLoad, reserveCombined, resolveCombined, syncCombinedOutcome } from './combined-delivery.ts';
+import { isPickup, isShipmentFeePaid, shipmentFee, formatAmount } from './payments.ts';
+import { findFreeSuitableDriver, isSuitableDriver, requiredVehicle } from './driver-matching.ts';
+
+const ACTIVE_OFFER = 'offered';
+const WAITING_DRIVER = 'waiting_driver';
+const DRIVER_PROBLEM = 'driver_problem';
+const NO_DRIVER_MESSAGE = 'Darawal hadda ma helin. Shaqaalaha ayaa ku caawinaya.';
 
 function today() {
   const d = new Date();
@@ -18,35 +25,80 @@ function recordActivity(id: string, action: string, events: LoopEvent[], message
   log.unshift({ id, action, ...(message ? { message } : {}), time: new Date().toISOString(), events });
   save('activity.json', log.slice(0, 200));
 }
+function waitLabel(minutes: number) { return String(Number(minutes.toFixed(2))); }
+function clearOfferFields(s: any) {
+  for (const field of ['deliveryPrice','driverPriceAt','offerAcceptedAt','offerExpiresAt','staffAssigned']) delete s[field];
+}
+function clearWaitFields(s: any) {
+  for (const field of ['driverWaitSince','driverWaitUntil']) delete s[field];
+}
+function clearProblemFields(s: any) {
+  for (const field of ['problemReason','problemStep']) delete s[field];
+}
+function mainOffice() {
+  const office = load('locations.json').find((l: any) => l.type === 'office' && String(l.name ?? '').trim().toLowerCase() === 'main office');
+  if (!office) throw new Error('Main office is missing');
+  if (!office.address || !String(office.address).trim()) throw new Error('Add the main office address first');
+  return office;
+}
+function driverCard(driver: any) {
+  return [
+    `Darawalka: ${driver.name}`,
+    `Telefoon: ${driver.phone ?? '—'}`,
+    `Gaari: ${driver.vehicle ?? '—'}`,
+    `Lambarka: ${driver.plate ?? '—'}`,
+    `Miisaanka ugu badan: ${driver.maxKg} kg`,
+  ].join('\n');
+}
+function driverBrief(s: any, rows: any[], customer: any) {
+  const info = deliveryLoad(s, rows);
+  const items = info.items.length > 1
+    ? `Alaabta:\n${info.items.map(r => `- ${shipmentKey(r)} · ${r.item} · ${r.kg} kg`).join('\n')}\nMiisaanka: ${info.kg} kg`
+    : `Alaabta: ${s.item}\nMiisaanka: ${s.kg} kg`;
+  return `Macmiilka: ${customer?.name ?? '—'}\nTelefoon: ${customer?.phone ?? '—'}\nGoobta: ${customer?.area ?? '—'}\n${items}`;
+}
+function parsePrice(value: unknown) {
+  if (typeof value === 'number') {
+    if (Number.isFinite(value) && value > 0) return value;
+    throw new Error('Enter a valid agreed price');
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const n = Number(value.replace(/,/g, '').trim());
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  throw new Error('Enter a valid agreed price');
+}
+
+function paymentReminderMessage(s: any) {
+  return `Fadlan bixi lacagta rarka ${shipmentKey(s)}: Xamuul ${formatAmount(shipmentFee(s))} SOS.`;
+}
+// Pickup still collects the shipment fee at the office. Delivery shipments are already paid.
+function pickupStatus(s: any) {
+  if (isShipmentFeePaid(s)) { s.paid = true; s.delivery_fee_paid = false; return 'handover'; }
+  s.paid = false; s.delivery_fee_paid = false; return 'pickup';
+}
 function waitForDriver(id: string, now: number): LoopEvent[] {
   const rows = load('shipments.json'), row = rows.find((s: any) => shipmentKey(s) === id);
-  const notify = !row.driverWaitSince;
-  changeShipment(row, {status:'waiting_driver', driver:null, offerExpiresAt:null,
-    driverWaitSince:new Date(now).toISOString(), driverWaitUntil:new Date(now + offerDurations().waiting).toISOString()});
-  save('shipments.json',rows);
-  return notify ? [messageEvent(row.customerId, 'Darawalladu hadda way mashquulsan yihiin. Fadlan sug, waan ku soo ogeysiin doonaa.')] : [];
-}
-function offerDriver(id: string, first = false, now = Date.now()): LoopEvent[] {
-  const current = load('shipments.json').find((s: any) => shipmentKey(s) === id);
-  if ((current.offerAttempts ?? 0) >= 3) return waitForDriver(id,now);
-  const result: any = tools.find(t => t.spec.name === 'offer_driver')!.run({ id });
-  const shipment = load('shipments.json').find((s: any) => shipmentKey(s) === id);
-  if (typeof result === 'string') {
-    return waitForDriver(id,now);
-  }
-  const rows = load('shipments.json'), row = rows.find((s: any) => shipmentKey(s) === id);
-  changeShipment(row,{offerAttempts:(row.offerAttempts ?? 0)+1, offerExpiresAt:new Date(now + offerDurations().offer).toISOString()});
-  save('shipments.json',rows);
-  return [...(first ? [messageEvent(shipment.customerId, 'Fadlan sug, darawal ayaan kuu raadinaynaa.')] : []),
-    messageEvent(result.driver, `Rarka: ${shipment.item}, ${shipment.kg} kg. Waqtiga: ${shipment.agreement?.time ?? shipment.deliveryTime}. Qiimaha gaarsiintu waa $${result.deliveryPrice}. Ma aqbashay?`)];
+  if (!row) throw new Error('Shipment not found');
+  const duration = offerDurations().waiting;
+  clearOfferFields(row); clearProblemFields(row);
+  delete row.driver;
+  delete row.deliveryTime; delete row.proposedDeliveryTime; delete row.agreement; delete row.deliveryConfirmed;
+  changeShipment(row, {
+    status: WAITING_DRIVER, driver: null, offerExpiresAt: null,
+    driverWaitSince: new Date(now).toISOString(), driverWaitUntil: new Date(now + duration).toISOString(),
+  }, 'No free suitable driver; waiting for one to become free');
+  save('shipments.json', rows);
+  const minutes = waitLabel(duration / 60000);
+  return [messageEvent(row.customerId, `Darawal hadda ma bannaana. Fadlan sug ${minutes} daqiiqo, haddii uu soo baxo waan ku soo ogeysiin doonaa.`)];
 }
 function pickupMessage(id: string, s: any): LoopEvent[] {
   const location = load('locations.json').find((l: any) => l.id === s.locationId);
   if (location && !s.handoverCode) {
     const rows = load('shipments.json'), row = rows.find((r: any) => shipmentKey(r) === id);
-    s.handoverCode = newHandoverCode(); row.handoverCode = s.handoverCode; save('shipments.json',rows);
+    s.handoverCode = newHandoverCode(); row.handoverCode = s.handoverCode; save('shipments.json', rows);
   }
-  return location ? [messageEvent(s.customerId, `Soo qaadashada rarka ${s.item}\nGoobta: ${location.name}\nCinwaanka: ${location.address || 'Fadlan la xiriir shaqaalaha.'}\nSaacadaha: ${location.hours}\nKhidmadda: $${s.fee}\nLambarka rarka: ${id}\nKoodhka wareejinta: *${s.handoverCode}*\nMarka aad rarka qaadanayso, koodhka sii shaqaalaha xafiiska.`)]
+  return location ? [messageEvent(s.customerId, `Soo qaadashada rarka ${s.item}\nXaaladda: Ready for pickup\nGoobta: ${location.name}\nCinwaanka: ${location.address || 'Fadlan la xiriir shaqaalaha.'}\nSaacadaha: ${location.hours}\nXamuul: ${formatAmount(shipmentFee(s))} SOS\nLambarka rarka: ${id}\nKoodhka wareejinta: *${s.handoverCode}*\nMarka aad rarka qaadanayso, koodhka sii shaqaalaha xafiiska.`)]
     : [{ step: 0, kind: 'staff', detail: 'Collection location missing' }];
 }
 function newHandoverCode(excluded: string[] = []) {
@@ -58,15 +110,17 @@ function newHandoverCode(excluded: string[] = []) {
 }
 function issueHandover(s: any) {
   s.handoverCode ??= newHandoverCode();
-  return messageEvent(s.customerId, `Soo qaadashada rarka ${s.item}\nLambarka rarka: ${shipmentKey(s)}\nKoodhka wareejinta: *${s.handoverCode}*. Fadlan koodhkan sii shaqaalaha xafiiska markaad rarka qaadanayso.`);
+  return messageEvent(s.customerId, `Soo qaadashada rarka ${s.item}\nXaaladda: Ready for pickup\nXamuul: ${formatAmount(shipmentFee(s))} SOS\nLambarka rarka: ${shipmentKey(s)}\nKoodhka wareejinta: *${s.handoverCode}*. Fadlan koodhkan sii shaqaalaha xafiiska markaad rarka qaadanayso.`);
 }
-function issueOfficeCode(s: any): LoopEvent[] {
-  s.officePickupCode = newHandoverCode();
-  const office = load('locations.json').find((l: any) => l.id === s.locationId);
-  return [messageEvent(s.driver, `Lambarka rarka: ${shipmentKey(s)}\nKoodhka ka qaadashada ${office?.name ?? 'xafiiska'}: *${s.officePickupCode}*. U sheeg shaqaalaha markaad timaaddo. Ka codso macmiilka koodhka markaad alaabta gaarsiiso.`),
-  ];
+function issueOfficeCode(s: any, rows: any[]): LoopEvent[] {
+  const office = mainOffice();
+  s.officePickupCode ??= newHandoverCode();
+  const reference = s.combinedShipmentIds ? `${s.deliveryId ?? 'Delivery'} (${s.combinedShipmentIds.join(', ')})` : shipmentKey(s);
+  const priceLine = Number(s.deliveryPrice) > 0
+    ? `\nQiimaha aad heshiiseen: ${formatAmount(s.deliveryPrice)} SOS. Macmiilka ayaa ku siinaya markaad alaabta gaarsiiso.` : '';
+  return [messageEvent(s.driver, `${s.combinedShipmentIds ? deliveryLabel(s, rows) + '\n' : ''}Xafiiska: ${office.name}\nCinwaanka: ${office.address}\nLambarka rarka: ${reference}\nKoodhka xafiiska: *${s.officePickupCode}*${s.deliveryTime ? `\nWaqtiga: ${s.deliveryTime}` : ''}${priceLine}\nTag xafiiska weyn oo u sheeg koodhka.`)];
 }
-function verifyHandover(s: any, rows: any[], code: unknown, expected: string, step: 'office'|'delivery') {
+function verifyingCode(s: any, rows: any[], code: unknown, expected: string, step: 'office'|'delivery') {
   if (typeof code === 'string' && code === expected && !(s.usedHandoverCodes ?? []).includes(code)) {
     (s.usedHandoverCodes ??= []).push(code);
     return;
@@ -79,28 +133,83 @@ function verifyHandover(s: any, rows: any[], code: unknown, expected: string, st
   throw new Error(attempts >= 3 ? 'Three incorrect codes. Shipment moved to Problems.' : `Incorrect code (${attempts}/3).`);
 }
 
+// Offer the shipment to the next free suitable driver, or wait for one.
+function offerDriver(id: string, now = Date.now()): LoopEvent[] {
+  const rows = load('shipments.json'), s = rows.find((r: any) => shipmentKey(r) === id);
+  if (!s) throw new Error('Shipment not found');
+  if (isPickup(s)) return [{ step: 0, kind: 'staff', detail: `${id}: Pickup shipment. No driver is assigned.` }];
+  const info = deliveryLoad(s, rows);
+  const drivers = load('drivers.json');
+  const driver = findFreeSuitableDriver(drivers, info.kg, s.rejectedDrivers ?? []);
+  if (!driver) return waitForDriver(id, now);
+  driver.free = false;
+  save('drivers.json', drivers);
+  clearOfferFields(s); clearWaitFields(s); clearProblemFields(s);
+  delete s.deliveryTime; delete s.proposedDeliveryTime; delete s.agreement; delete s.deliveryConfirmed; delete s.officePickupCode;
+  changeShipment(s, {
+    status: ACTIVE_OFFER, driver: driver.id, offerExpiresAt: new Date(now + offerDurations().offer).toISOString(),
+    offerAttempts: (s.offerAttempts ?? 0) + 1,
+  }, `Offered to ${driver.name}`);
+  save('shipments.json', rows);
+  const customer = load('customers.json').find((c: any) => c.id === s.customerId);
+  const customerMessage = [
+    ...(s.combinedShipmentIds ? [deliveryLabel(s, rows)] : []),
+    driverCard(driver),
+    'Wac darawalka oo ku heshiiya qiimaha.',
+  ].join('\n');
+  const driverMessage = [
+    `Dalab cusub: ${s.combinedShipmentIds ? (s.deliveryId ?? id) : id}`,
+    driverBrief(s, rows, customer),
+    'Fadlan qor qiimaha aad ku heshiiyay.',
+  ].join('\n');
+  return [messageEvent(s.customerId, customerMessage), messageEvent(driver.id, driverMessage)];
+}
+
 function activity() {
   try { return load('activity.json'); } catch (e: any) { if (e.code === 'ENOENT') return []; throw e; }
 }
 export function getActivity() { return activity(); }
 
-// Process deadlines on dashboard refresh and before actions. Each transition is persisted.
+// Process deadlines and free-driver waiting on refresh, before actions, and after an action frees a driver.
 export function checkDriverOffers(now = Date.now()) {
   const ids = (load('shipments.json') as any[]).map(shipmentKey);
   for (const id of ids) {
-    const rows = load('shipments.json'), s = rows.find((r: any) => shipmentKey(r) === id);
-    if (s.status === 'waiting_driver' && s.driverWaitUntil && Date.parse(s.driverWaitUntil) <= now) {
-      changeShipment(s,{status:'driver_problem', problemReason:'No driver after waiting', problemStep:'driver search'},'Driver wait exceeded the deadline');
-      save('shipments.json',rows);
-      recordActivity(id,'driver_problem',[{step:0,kind:'staff',detail:'Driver wait expired; staff review required'}]);
-    } else if (['offered','time_agreement'].includes(s.status) && !s.agreement?.driverAccepted &&
-      s.offerExpiresAt && Date.parse(s.offerExpiresAt) <= now) {
-      const drivers = load('drivers.json'), driver = drivers.find((d: any) => d.id === s.driver);
-      if (driver) { driver.free = true; save('drivers.json',drivers); }
-      (s.rejectedDrivers ??= []).push(s.driver);
-      changeShipment(s,{status:'delivery',driver:null,offerExpiresAt:null},'Driver offer timed out');
-      save('shipments.json',rows);
-      recordActivity(id,'driver_timeout',offerDriver(id,false,now));
+    let rows = load('shipments.json');
+    let s = rows.find((r: any) => shipmentKey(r) === id);
+    if (!s) continue;
+    if (s.status === WAITING_DRIVER) {
+      const info = deliveryLoad(s, rows), drivers = load('drivers.json');
+      // Offer a suitable driver as soon as one is free, even if the next refresh is a little late.
+      if (findFreeSuitableDriver(drivers, info.kg, s.rejectedDrivers ?? [])) {
+        const events = offerDriver(id, now);
+        recordActivity(id, 'driver_offer', events);
+      } else if (s.driverWaitUntil && Date.parse(s.driverWaitUntil) <= now) {
+        clearOfferFields(s); delete s.driver;
+        changeShipment(s, { status: DRIVER_PROBLEM, problemReason: 'No driver after waiting', problemStep: 'driver search' },
+          'Driver wait exceeded the deadline; moved to Problems');
+        save('shipments.json', rows);
+        recordActivity(id, 'driver_problem', [
+          messageEvent(s.customerId, NO_DRIVER_MESSAGE),
+          { step: 0, kind: 'staff', detail: `${id}: No driver after waiting. Added to Problems.` },
+        ]);
+      }
+    } else if (s.status === ACTIVE_OFFER && s.offerExpiresAt && Date.parse(s.offerExpiresAt) <= now) {
+      const oldDriver = s.driver;
+      const drivers = load('drivers.json'), driver = drivers.find((d: any) => d.id === oldDriver);
+      if (driver) { driver.free = true; save('drivers.json', drivers); }
+      if (oldDriver) {
+        const rejected = [...(s.rejectedDrivers ?? [])];
+        if (!rejected.includes(oldDriver)) rejected.push(oldDriver);
+        s.rejectedDrivers = rejected;
+      }
+      clearOfferFields(s); delete s.driver;
+      changeShipment(s, { status: 'delivery', driver: null, offerExpiresAt: null }, 'Driver agreement time expired');
+      save('shipments.json', rows);
+      const events = [...(oldDriver ? [messageEvent(oldDriver, `Offer expired: ${id}.`)] : []), ...offerDriver(id, now)];
+      recordActivity(id, 'driver_timeout', events);
+    } else if (s.status === 'delivery' && !s.driver) {
+      const events = offerDriver(id, now);
+      recordActivity(id, 'driver_offer', events);
     }
   }
 }
@@ -108,21 +217,22 @@ export function checkDriverOffers(now = Date.now()) {
 // Called when the local dashboard refreshes. Each reminder and alert is recorded once.
 export function checkOverdue() {
   const rows = load('shipments.json');
-  const now = Date.now(), day = 24 * 60 * 60 * 1000;
+  const { reminderMinutes, staffAlertMinutes } = timingSettings();
+  const now = Date.now(), reminderDelay = reminderMinutes * 60000, staffAlertDelay = staffAlertMinutes * 60000;
   let changed = false;
   for (const s of rows) {
     if (s.status !== 'notified') continue;
     const notified = Date.parse(s.notifiedAt ?? s.statusSince ?? '');
     if (!Number.isFinite(notified)) continue;
-    if (!s.remindedAt && now - notified >= day) {
+    if (!s.remindedAt && now - notified >= reminderDelay) {
       const time = new Date(now).toISOString();
-      changeShipment(s, { remindedAt:time }, 'No customer reply after 24 hours; one reminder sent');
-      recordActivity(shipmentKey(s), 'reminder', [messageEvent(s.customerId, 'Fadlan noo sheeg haddii aad soo qaadanayso ama laguu keenayo.')]);
+      changeShipment(s, { remindedAt:time }, `No customer reply after ${reminderMinutes} minutes; one reminder sent`);
+      recordActivity(shipmentKey(s), 'reminder', [messageEvent(s.customerId, 'Weli ma aadan dooran. Ma soo qaadanaysaa mise ma kuu keennaa?')]);
       changed = true;
-    } else if (s.remindedAt && !s.staffAlertAt && now - Date.parse(s.remindedAt) >= day) {
+    } else if (s.remindedAt && !s.staffAlertAt && now - Date.parse(s.remindedAt) >= staffAlertDelay) {
       const time = new Date(now).toISOString();
       changeShipment(s, { staffAlertAt:time }, 'No reply after the reminder; staff review required');
-      recordActivity(shipmentKey(s), 'staff_alert', [{ step:0, kind:'staff', detail:'No reply after reminder. Staff review required.' }]);
+      recordActivity(shipmentKey(s), 'staff_alert', [{ step:0, kind:'staff', detail:`${shipmentKey(s)}: macmiilku kama jawaabin. Fadlan wac.` }]);
       changed = true;
     }
   }
@@ -145,6 +255,7 @@ export async function performAction(input: any) {
   const shipments = load('shipments.json');
   const s = shipments.find((x: any) => shipmentKey(x) === id);
   if (!s) throw new Error('Shipment not found');
+  if (s.combinedOwner) throw new Error('Use the combined delivery owner shipment');
   let events: LoopEvent[] = [];
   if (action === 'advance') {
     const locations = load('locations.json');
@@ -168,13 +279,8 @@ export async function performAction(input: any) {
     if (!s.ready || !s.arrivalDate || s.arrivalDate > today() || location?.type !== 'office') throw new Error('Set an arrived date and mark the shipment ready at an office first');
     const customer = load('customers.json').find((c: any) => c.id === s.customerId);
     if (!customer?.phone) throw new Error('Customer phone is missing');
-    events = [messageEvent(s.customerId, [
-      `Salaan ${customer.name}, rarkaaga waa soo gaaray ${location.name}.`, '',
-      'Faahfaahinta dalabka', `Lambarka: ${shipmentKey(s)}`, `Alaabta: ${s.item}`,
-      `Miisaanka: ${s.kg} kg`, `Khidmadda: $${s.fee}`, `Goobta: ${location.name}`,
-      `Saacadaha: ${location.hours ?? 'La xiriir shaqaalaha'}`, `Taariikhda: ${s.arrivalDate}`, '',
-      'Ma rabtaa inaad soo qaadato mise in laguu geeyo?'
-    ].join('\n'))];
+    events = [messageEvent(s.customerId,
+      `Salaan ${customer.name}, alaabtaadii ${shipmentKey(s)} (${s.item}, ${s.kg} kg) way timid.\nKharashka shixnadda waa la bixiyay.`)];
     s.notifiedAt = new Date().toISOString();
     changeShipment(s, { status: 'notified' }, 'Staff approved the arrival notification'); save('shipments.json', shipments);
   } else if (action === 'schedule') {
@@ -188,39 +294,182 @@ export async function performAction(input: any) {
     events = [{ step: 0, kind: 'staff', detail: ready ? 'Shipment marked ready' : 'Shipment schedule updated' }];
   } else if (action === 'choice') {
     if (s.status !== 'notified' || !['pickup','delivery'].includes(answer)) throw new Error('No pending customer choice');
-    changeShipment(s, { status: answer === 'delivery' ? 'delivery_time' : 'pickup' }, `Customer selected ${answer}`); save('shipments.json', shipments);
-    events = answer === 'pickup' ? pickupMessage(id, s)
-      : [messageEvent(s.customerId, 'Fadlan dooro taariikhda iyo waqtiga gaarsiinta.')];
-  } else if (action === 'delivery_time') {
-    if (s.status !== 'delivery_time') throw new Error('Choose a delivery time');
-    const time = futureTime(answer);
-    const driver = load('drivers.json').find((d: any) => d.free && d.maxKg >= s.kg);
-    if (!driver) {
-      changeShipment(s, { deliveryTime:time, proposedDeliveryTime:time });
+    if (answer === 'delivery' && reserveCombined(s,shipments)) {
+      s.fulfillment = 'delivery';
+      events = [messageEvent(s.customerId, 'Ma rabtaa in laguu wada keeno?\n' +
+        deliveryLabel({...s,combinedShipmentIds:s.combineCandidates,deliveryId:'Pending'},shipments))];
+      save('shipments.json',shipments);
+    } else if (answer === 'pickup') {
+      changeShipment(s, { fulfillment:'pickup', status:pickupStatus(s) }, 'Customer selected pickup');
       save('shipments.json', shipments);
-      events = waitForDriver(id,Date.now());
+      events = pickupMessage(id, s);
     } else {
-      const deliveryPrice = Number(driver.price);
-      changeShipment(s, { status:'delivery_confirm', deliveryTime:time, proposedDeliveryTime:time, quotedDeliveryPrice:deliveryPrice, quotedTotal:Number(s.fee) + deliveryPrice });
+      changeShipment(s, { fulfillment:'delivery' }, 'Customer selected delivery');
       save('shipments.json', shipments);
-      events = [messageEvent(s.customerId, `Waqtiga: ${time}. Wadarta: $${s.quotedTotal}. Ma hubtaa?`)];
+      events = offerDriver(id, Date.now());
     }
-  } else if (action === 'confirm_delivery') {
-    if (s.status !== 'delivery_confirm' || !['yes','no'].includes(answer)) throw new Error('No pending delivery confirmation');
-    if (answer === 'yes') futureTime(s.proposedDeliveryTime);
-    if (answer === 'yes') proposeTime(s, s.proposedDeliveryTime, 'customer');
-    changeShipment(s, { status: answer === 'yes' ? 'delivery' : 'pickup', deliveryConfirmed:answer === 'yes' }, answer === 'yes' ? 'Customer confirmed delivery' : 'Customer chose pickup instead'); save('shipments.json', shipments);
-    events = answer === 'yes' ? offerDriver(id, true) : pickupMessage(id, s);
-  } else if (action === 'retry_driver') {
-    if (!['waiting_driver','driver_problem'].includes(s.status) || !s.deliveryConfirmed) throw new Error('Customer must confirm the delivery time and price first');
-    s.offerAttempts = 0; s.driverWaitSince = null; s.driverWaitUntil = null;
-    changeShipment(s, { status: 'delivery' }); save('shipments.json', shipments);
-    events = offerDriver(id);
-  } else if (action === 'reschedule') {
-    if (s.status !== 'waiting_driver' || !['time','pickup'].includes(answer)) throw new Error('No pending delivery choice');
-    s.deliveryConfirmed = false; s.noDriverNotified = false;
-    changeShipment(s, { status:answer === 'time' ? 'delivery_time' : 'pickup' }); save('shipments.json', shipments);
-    events = answer === 'time' ? [messageEvent(s.customerId, 'Fadlan dooro taariikhda iyo waqtiga gaarsiinta.')] : pickupMessage(id,s);
+  } else if (action === 'combine_choice') {
+    if (s.status !== 'combine_choice' || !['yes','no'].includes(answer)) throw new Error('No combined delivery choice pending');
+    resolveCombined(s,shipments,answer === 'yes');
+    s.fulfillment = 'delivery';
+    changeShipment(s,{status:'delivery'},answer === 'yes' ? 'Customer chose combined delivery' : 'Customer chose separate deliveries');
+    save('shipments.json',shipments);
+    events = offerDriver(id, Date.now());
+  } else if (action === 'delivery_time') {
+    if (s.status !== 'delivery_time') throw new Error('Accept a driver offer before choosing a delivery time');
+    if (input.role && input.role !== 'customer') throw new Error('Only the customer chooses the delivery time');
+    if (input.actorId && input.actorId !== s.customerId) throw new Error('This delivery is not for you');
+    if (!s.driver) throw new Error('No accepted driver for this delivery');
+    const time = futureTime(answer);
+    checkDriverTime(shipments, id, s.driver, time);
+    const driver = load('drivers.json').find((d: any) => d.id === s.driver);
+    if (!driver) throw new Error('Driver not found');
+    mainOffice();
+    delete s.agreement; delete s.offerExpiresAt;
+    changeShipment(s, {
+      status: 'assigned', deliveryTime: time, proposedDeliveryTime: time, deliveryConfirmed: true,
+    }, 'Customer accepted the offer and chose a delivery time');
+    const price = Number(s.deliveryPrice) > 0
+      ? `Qiimaha: ${formatAmount(s.deliveryPrice)} SOS. Waxaad siinaysaa darawalka marka alaabta la gaarsiiyo.`
+      : 'Qiimaha: waxaad siinaysaa darawalka marka alaabta la gaarsiiyo.';
+    events = [
+      messageEvent(s.customerId, `Waqtiga gaarsiinta: ${time}.\nDarawalka: ${driver.name} · ${driver.phone}\n${price}`),
+      ...issueOfficeCode(s, shipments),
+    ];
+    save('shipments.json', shipments);
+  } else if (action === 'driver_price') {
+    if (s.status !== ACTIVE_OFFER || !s.driver) throw new Error('No pending driver offer');
+    if (input.role !== 'driver' || input.actorId !== s.driver) throw new Error('This offer is no longer available');
+    if (s.offerExpiresAt && Date.parse(s.offerExpiresAt) <= Date.now()) throw new Error('This offer has expired');
+    const price = parsePrice(input.price ?? input.amount ?? input.answer);
+    const driver = load('drivers.json').find((d: any) => d.id === s.driver);
+    const nowIso = new Date().toISOString();
+    changeShipment(s, { deliveryPrice: price, driverPriceAt: nowIso }, `Driver entered agreed price: ${formatAmount(price)} SOS`);
+    save('shipments.json', shipments);
+    events = [
+      messageEvent(s.customerId, `${s.combinedShipmentIds ? deliveryLabel(s, shipments) + '\n' : ''}Darawalka ${driver?.name ?? s.driver} wuxuu ku heshiiyay qiimaha ${formatAmount(price)} SOS. Ma aqbashaa?`),
+      messageEvent(s.driver, `Qiimaha ${formatAmount(price)} SOS waa la diray. Sug aqbalista macmiilka.`),
+      { step: 0, kind: 'staff', detail: `${id}: Driver entered ${formatAmount(price)} SOS. Waiting for the customer to accept.` },
+    ];
+  } else if (action === 'accept_offer') {
+    if (s.status !== ACTIVE_OFFER || !s.driver) throw new Error('No pending driver offer');
+    if (input.role !== 'customer' || input.actorId !== s.customerId) throw new Error('This offer is not for you');
+    if (s.offerExpiresAt && Date.parse(s.offerExpiresAt) <= Date.now()) throw new Error('This offer has expired');
+    if (!(Number(s.deliveryPrice) > 0)) throw new Error('Wait for the driver to enter an agreed price');
+    const driver = load('drivers.json').find((d: any) => d.id === s.driver);
+    const price = Number(s.deliveryPrice);
+    clearOfferFields(s);
+    changeShipment(s, { status: 'delivery_time', deliveryPrice: price, acceptedOfferAt: new Date().toISOString() }, 'Customer accepted the driver offer');
+    save('shipments.json', shipments);
+    events = [
+      messageEvent(s.customerId, 'Waa la aqbalay. Fadlan dooro taariikhda iyo waqtiga gaarsiinta.'),
+      messageEvent(s.driver, `Macmiilku wuu aqbalay dalabka. Qiimaha la heshiiyay: ${formatAmount(price)} SOS. Sug waqtiga iyo koodhka xafiiska.`),
+      { step: 0, kind: 'staff', detail: `${id}: Customer accepted ${driver?.name ?? s.driver} at ${formatAmount(price)} SOS. Waiting for delivery time.` },
+    ];
+  } else if (action === 'another_driver') {
+    if (s.status !== ACTIVE_OFFER || !s.driver) throw new Error('No pending driver offer');
+    if (input.role !== 'customer' || input.actorId !== s.customerId) throw new Error('This offer is not for you');
+    const oldDriver = s.driver;
+    const drivers = load('drivers.json'), driver = drivers.find((d: any) => d.id === oldDriver);
+    if (driver) { driver.free = true; save('drivers.json', drivers); }
+    const rejected = [...(s.rejectedDrivers ?? [])];
+    if (!rejected.includes(oldDriver)) rejected.push(oldDriver);
+    s.rejectedDrivers = rejected;
+    clearOfferFields(s); delete s.driver;
+    changeShipment(s, { status: 'delivery', driver: null }, 'Customer asked for another driver');
+    save('shipments.json', shipments);
+    events = [messageEvent(oldDriver, `Macmiilku ma aqbalin dalabka: ${id}.`), ...offerDriver(id, Date.now())];
+  } else if (action === 'driver') {
+    if (s.status !== ACTIVE_OFFER || !s.driver) throw new Error('No pending driver offer');
+    if (input.role !== 'driver' || input.actorId !== s.driver) throw new Error('This offer is no longer available');
+    if (answer !== 'reject') throw new Error('Only the customer can accept the offer');
+    const oldDriver = s.driver;
+    const drivers = load('drivers.json'), driver = drivers.find((d: any) => d.id === oldDriver);
+    if (driver) { driver.free = true; save('drivers.json', drivers); }
+    const rejected = [...(s.rejectedDrivers ?? [])];
+    if (!rejected.includes(oldDriver)) rejected.push(oldDriver);
+    s.rejectedDrivers = rejected;
+    clearOfferFields(s); delete s.driver;
+    changeShipment(s, { status: 'delivery', driver: null }, 'Driver rejected; looking for another driver');
+    save('shipments.json', shipments);
+    events = offerDriver(id, Date.now());
+  } else if (action === 'dispatch' || action === 'request_driver' || action === 'retry_driver') {
+    if (isPickup(s)) {
+      if (action === 'retry_driver') throw new Error('Pickup shipments never have a driver');
+      events = [{ step: 0, kind: 'staff', detail: `${id}: Pickup shipment. No driver is assigned.` }];
+    } else if (['offered','delivery_time','assigned','picked_up','delivered','collected','cancelled','return_pending'].includes(s.status)) {
+      throw new Error('A driver is already assigned or the shipment is complete');
+    } else if (!['delivery','waiting_driver','driver_problem'].includes(s.status)) {
+      throw new Error('Customer must choose delivery first');
+    } else {
+      clearProblemFields(s);
+      changeShipment(s, { status: 'delivery', driver: null, offerExpiresAt: null }, 'Driver search requested');
+      save('shipments.json', shipments);
+      events = offerDriver(id, Date.now());
+    }
+  } else if (action === 'staff_assign_driver') {
+    if (isPickup(s)) throw new Error('Pickup shipments never have a driver');
+    if (!['offered','delivery','driver_problem','waiting_driver'].includes(s.status)) throw new Error('Staff can assign a driver while searching, waiting, offered or in Problems');
+    const drivers = load('drivers.json'), info = deliveryLoad(s, shipments);
+    const driver = drivers.find((d: any) => d.id === input.driverId);
+    if (!driver || !isSuitableDriver(driver, info.kg)) throw new Error(`Choose a suitable ${requiredVehicle(info.kg)} driver for ${info.kg} kg`);
+    const oldDriver = s.driver;
+    if (!driver.free && driver.id !== oldDriver) throw new Error('Choose an available suitable driver');
+    let price: number | undefined;
+    if (input.price !== undefined && input.price !== null && input.price !== '') price = parsePrice(input.price);
+    if (oldDriver && oldDriver !== driver.id) {
+      const old = drivers.find((d: any) => d.id === oldDriver);
+      if (old) old.free = true;
+      s.rejectedDrivers = [...new Set([...(s.rejectedDrivers ?? []), oldDriver])];
+    }
+    driver.free = false; save('drivers.json', drivers);
+    clearOfferFields(s); clearWaitFields(s); clearProblemFields(s);
+    delete s.deliveryPrice; delete s.officePickupCode;
+    if (price !== undefined) s.deliveryPrice = price;
+    changeShipment(s, {
+      status: 'delivery_time', driver: driver.id, staffAssigned: true, acceptedOfferAt: new Date().toISOString(),
+    }, `Staff assigned ${driver.name}`);
+    save('shipments.json', shipments);
+    const customer = load('customers.json').find((c: any) => c.id === s.customerId);
+    events = [
+      messageEvent(s.customerId, `${driverCard(driver)}\nFadlan dooro taariikhda iyo waqtiga gaarsiinta.`),
+      messageEvent(driver.id, `Dalab cusub: ${s.combinedShipmentIds ? (s.deliveryId ?? id) : id}\n${driverBrief(s, shipments, customer)}\nMacmiilku wuu aqbalay. Sug waqtiga iyo koodhka xafiiska.`),
+      { step: 0, kind: 'staff', detail: `${id}: Staff assigned ${driver.name}. Waiting for the customer's delivery time.` },
+    ];
+  } else if (action === 'extend_time') {
+    const now = Date.now(), durations = offerDurations();
+    if (s.status === ACTIVE_OFFER) {
+      const base = Math.max(now, Date.parse(s.offerExpiresAt ?? '') || now);
+      const until = new Date(base + durations.offer).toISOString();
+      changeShipment(s, { offerExpiresAt: until }, 'Staff extended the driver agreement time');
+      save('shipments.json', shipments);
+      events = [
+        { step: 0, kind: 'staff', detail: `${id}: Driver agreement time extended to ${new Date(until).toLocaleString()}.` },
+        messageEvent(s.customerId, 'Waqtiga heshiiska darawalka waa la dheereeyay.'),
+      ];
+    } else if (s.status === WAITING_DRIVER) {
+      const base = Math.max(now, Date.parse(s.driverWaitUntil ?? '') || now);
+      const until = new Date(base + durations.waiting).toISOString();
+      changeShipment(s, { driverWaitUntil: until }, 'Staff extended the no-driver waiting time');
+      save('shipments.json', shipments);
+      events = [
+        { step: 0, kind: 'staff', detail: `${id}: Waiting time extended to ${new Date(until).toLocaleString()}.` },
+        messageEvent(s.customerId, `Waqtiga sugitaanka waa la dheereeyay. Fadlan sug ${waitLabel(durations.waiting / 60000)} daqiiqo.`),
+      ];
+    } else if ([DRIVER_PROBLEM,'time_problem'].includes(s.status)) {
+      clearOfferFields(s); clearProblemFields(s); delete s.driver;
+      changeShipment(s, {
+        status: WAITING_DRIVER, driver: null, offerExpiresAt: null,
+        driverWaitSince: new Date(now).toISOString(), driverWaitUntil: new Date(now + durations.waiting).toISOString(),
+      }, 'Staff gave more time to find a driver');
+      save('shipments.json', shipments);
+      events = [
+        { step: 0, kind: 'staff', detail: `${id}: More time given; searching for a driver again.` },
+        messageEvent(s.customerId, `Darawal hadda ma bannaana. Fadlan sug ${waitLabel(durations.waiting / 60000)} daqiiqo, haddii uu soo baxo waan ku soo ogeysiin doonaa.`),
+      ];
+    } else throw new Error('There is no active driver timer to extend');
+  } else if (action === 'confirm_delivery' || action === 'reschedule' || action === 'time_suggest' || action === 'time_accept' || action === 'staff_time') {
+    throw new Error('The delivery flow now uses Accept offer, Another driver and the delivery time step');
   } else if (['staff_question','customer_chat','driver_chat'].includes(action)) {
     const role = input.role;
     if (!['customer','driver'].includes(role) || (action === 'customer_chat' && role !== 'customer') ||
@@ -230,53 +479,85 @@ export async function performAction(input: any) {
     if (typeof answer !== 'string' || !answer.trim() || answer.trim().length > 2000) throw new Error('Enter a message up to 2000 characters');
     events = action === 'staff_question' ? [messageEvent(participant, `Rarka ${shipmentKey(s)}: ${answer.trim()}`)] : [];
   } else if (action === 'reply') {
-    if (!['notified','pickup','delivery','waiting_driver','offered','assigned'].includes(s.status)) throw new Error('Approve the shipment first');
+    if (!['notified','combine_choice','pickup','delivery','waiting_driver','offered','delivery_time','assigned','handover','picked_up','driver_problem'].includes(s.status)) throw new Error('Approve the shipment first');
     if (typeof message !== 'string' || !message.trim()) throw new Error('Enter a customer reply');
     events = await runAgent(`Customer ${id} says: ${message.trim()}`);
-  } else if (action === 'paid') {
-    s.paid = true;
-    if (s.status === 'pickup') {
-      changeShipment(s, { status:'handover' }, 'Staff confirmed pickup payment; handover code issued');
-      events = [issueHandover(s)];
-    } else if (s.status === 'assigned' && !s.officePickupCode) {
-      events = issueOfficeCode(s);
-    } else events = [{ step: 0, kind: 'staff', detail: 'Payment confirmed by staff' }];
+  } else if (action === 'paid' || action === 'mark_payment_paid') {
+    if (!isPickup(s)) throw new Error('Delivery shipments are already paid; no payment step is needed');
+    if (isShipmentFeePaid(s)) throw new Error('Payment is already confirmed');
+    if (s.status !== 'pickup') throw new Error('Pickup payment is not pending');
+    changeShipment(s, { shipment_fee_paid:true, delivery_fee_paid:false, paid:true }, 'Shipment fee confirmed paid');
+    changeShipment(s, { status:'handover' }, 'Staff confirmed pickup payment; handover code issued');
+    events = [issueHandover(s)];
     save('shipments.json', shipments);
+  } else if (action === 'payment_reminder' || action === 'send_payment_reminder') {
+    if (!isPickup(s)) throw new Error('Delivery shipments are already paid; no payment step is needed');
+    if (isShipmentFeePaid(s)) throw new Error('Payment is already confirmed');
+    s.paymentReminderAt = new Date().toISOString();
+    s.paymentReminderCount = (s.paymentReminderCount ?? 0) + 1;
+    events = [messageEvent(s.customerId, paymentReminderMessage(s)),
+      { step: 0, kind: 'staff', detail: `Payment reminder sent to customer: Xamuul ${formatAmount(shipmentFee(s))} SOS` }];
+    save('shipments.json', shipments);
+  } else if (['switch_pickup','pick_up'].includes(action)) {
+    if (['picked_up','delivered','collected','cancelled','return_pending','code_problem'].includes(s.status))
+      throw new Error('This shipment cannot switch to pickup now');
+    const members = s.combinedShipmentIds ? shipments.filter((r: any) => shipmentKey(r) === shipmentKey(s) || (s.combinedShipmentIds as string[]).includes(shipmentKey(r))) : [s];
+    const eventsList: LoopEvent[] = [];
+    const drivers = load('drivers.json');
+    for (const r of members) {
+      if (r.driver) {
+        const d = drivers.find((x: any) => x.id === r.driver);
+        if (d) d.free = true;
+      }
+      clearOfferFields(r); clearWaitFields(r); clearProblemFields(r);
+      for (const field of ['driver','deliveryTime','proposedDeliveryTime','agreement','deliveryConfirmed','officePickupCode']) delete r[field];
+      delete r.combinedShipmentIds; delete r.combinedOwner; delete r.deliveryId; delete r.combineCandidates;
+      r.separateDelivery = true; r.deliveryConfirmed = false;
+      changeShipment(r, { fulfillment:'pickup', status:pickupStatus(r), paid:isShipmentFeePaid(r) }, 'Switched to pickup; no driver will be assigned');
+      eventsList.push(...pickupMessage(shipmentKey(r), r));
+    }
+    save('drivers.json', drivers);
+    save('shipments.json', shipments);
+    events = eventsList;
   } else if (action === 'collect' || action === 'driver_complete') {
     const delivery = action === 'driver_complete';
     if (delivery && (input.role !== 'driver' || input.actorId !== s.driver)) throw new Error('Only the assigned driver can complete delivery');
     const expected = delivery ? 'picked_up' : 'handover';
     if (s.status !== expected || !s.handoverCode)
       throw new Error('Handover code does not match or shipment is not ready');
-    if (delivery) verifyHandover(s,shipments,input.code,s.handoverCode,'delivery');
+    if (delivery && isPickup(s)) throw new Error('Pickup shipments have no driver delivery');
+    if (delivery) verifyingCode(s,shipments,input.code,s.handoverCode,'delivery');
     else if (input.code !== s.handoverCode) throw new Error('Handover code does not match');
     changeShipment(s, { status:delivery ? 'delivered' : 'collected' },
       delivery ? 'Driver confirmed customer handover code' : 'Staff confirmed the pickup handover code');
+    syncCombinedOutcome(s,shipments);
     delete s.handoverCode;
     if (delivery) {
       const drivers = load('drivers.json'); const driver = drivers.find((d: any) => d.id === s.driver);
       if (driver) { driver.free = true; save('drivers.json', drivers); }
     }
     save('shipments.json', shipments);
-    events = delivery ? [messageEvent(s.customerId, `Rarka waa laguu keenay. Lambarka: ${id}. Fadlan qiimee 1 ilaa 5.`),
-      messageEvent(s.driver, `Delivered: ${id}. You are free.`), {step:0,kind:'staff',detail:`Delivered: ${id}. Driver is free.`}]
+    events = delivery ? [messageEvent(s.customerId, `Rarka waa laguu keenay. Lambarka: ${s.deliveryId ?? id}. Fadlan qiimee 1 ilaa 5.`),
+      messageEvent(s.driver, `Delivered: ${s.deliveryId ?? id}. You are free.`), {step:0,kind:'staff',detail:`Delivered: ${s.deliveryId ?? id}. Driver is free.`}]
       : [messageEvent(s.customerId, `Rarka waa la guddoonsiiyey. Lambarka: ${id}. Fadlan qiimee 1 ilaa 5.`)];
   } else if (action === 'driver_pickup') {
-    if (s.status !== 'assigned' || !s.paid || !s.officePickupCode)
+    if (isPickup(s) || s.status !== 'assigned' || !s.officePickupCode)
       throw new Error('Enter the driver’s office pickup code');
-    verifyHandover(s,shipments,input.code,s.officePickupCode,'office');
+    verifyingCode(s,shipments,input.code,s.officePickupCode,'office');
     delete s.officePickupCode;
     changeShipment(s, { status:'picked_up' }, 'Staff confirmed the driver picked up the shipment');
     s.handoverCode = newHandoverCode();
-    events = [messageEvent(s.customerId, `Darawalku wuu qaaday rarka. Lambarka rarka: ${id}\nKoodhka wareejinta: *${s.handoverCode}*. Sii darawalka marka aad alaabta hesho.`)]; save('shipments.json', shipments);
+    const price = Number(s.deliveryPrice) > 0 ? `\nQiimaha darawalka: ${formatAmount(s.deliveryPrice)} SOS. Siin darawalka markaad alaabta hesho.` : '';
+    events = [messageEvent(s.customerId, `Darawalku wuu qaaday rarka. Lambarka: ${s.deliveryId ?? id}\nKoodhka wareejinta: *${s.handoverCode}*. Sii darawalka marka aad alaabta hesho.${price}`)]; save('shipments.json', shipments);
   } else if (action === 'cancel_shipment') {
     if (typeof input.reason !== 'string' || !input.reason.trim()) throw new Error('Enter a cancellation reason');
     if (['delivered','collected','cancelled','return_pending'].includes(s.status)) throw new Error('Shipment cannot be cancelled');
     const pickedUp = s.status === 'picked_up' || (s.status === 'code_problem' && s.previousStatus === 'picked_up');
     const reason = input.reason.trim().slice(0,500);
     s.usedHandoverCodes = [...(s.usedHandoverCodes ?? []), ...[s.handoverCode,s.officePickupCode].filter(Boolean)];
-    delete s.handoverCode; delete s.officePickupCode; s.refundNeeded = !!s.paid;
+    delete s.handoverCode; delete s.officePickupCode; s.refundNeeded = isShipmentFeePaid(s);
     changeShipment(s,{status:pickedUp ? 'return_pending' : 'cancelled',cancelReason:reason},'Shipment cancelled: ' + reason);
+    syncCombinedOutcome(s,shipments);
     if (s.driver && !pickedUp) { const drivers = load('drivers.json'), d = drivers.find((x:any) => x.id === s.driver);
       if (d) { d.free = true; save('drivers.json',drivers); } }
     save('shipments.json',shipments);
@@ -287,83 +568,23 @@ export async function performAction(input: any) {
     if (s.status !== 'return_pending') throw new Error('No cargo return pending');
     const drivers = load('drivers.json'), d = drivers.find((x:any) => x.id === s.driver);
     if (d) { d.free = true; save('drivers.json',drivers); }
-    changeShipment(s,{status:'cancelled'},'Staff confirmed cargo returned'); save('shipments.json',shipments);
+    changeShipment(s,{status:'cancelled'},'Staff confirmed cargo returned'); syncCombinedOutcome(s,shipments); save('shipments.json',shipments);
     events = [{step:0,kind:'staff',detail:`Cargo returned: ${id}. Driver free.`}];
   } else if (action === 'rate_delivery') {
     const rating = Number(answer);
     if (!['delivered','collected'].includes(s.status) || input.role !== 'customer' || input.actorId !== s.customerId || s.rating != null ||
       !Number.isInteger(rating) || rating < 1 || rating > 5) throw new Error('Rating is unavailable');
     s.rating = rating; s.ratedAt = new Date().toISOString(); save('shipments.json',shipments);
-    events = [{step:0,kind:'staff',detail:`Customer rated delivery ${rating}/5`}];
+    events = [messageEvent(s.customerId, 'Mahadsanid! Qiimayntaada waa la diiwaan geliyay.'),
+      {step:0,kind:'staff',detail:`Customer rated delivery ${rating}/5`}];
   } else if (action === 'office_code') {
-    if (s.status !== 'assigned' || !s.paid || !s.driver || s.officePickupCode) throw new Error('Office code cannot be issued');
-    events = issueOfficeCode(s); save('shipments.json', shipments);
-  } else if (action === 'time_suggest') {
-    if (input.role === 'driver') throw new Error('Drivers can accept or reject the delivery offer');
-    if (!['offered','time_agreement'].includes(s.status) || !s.agreement) throw new Error('No active time proposal');
-    const by = input.role;
-    if (!['customer','driver'].includes(by) || input.actorId !== (by === 'customer' ? s.customerId : s.driver)) throw new Error('Invalid participant');
-    const time = futureTime(answer);
-    if (time === s.agreement.time) throw new Error('Choose a different time');
-    checkDriverTime(shipments,id,s.driver,time);
-    const failed = (s.agreement.failed ?? 0) + 1;
-    proposeTime(s,time,by,failed);
-    changeShipment(s,{status:failed >= 3 ? 'time_problem' : 'time_agreement'}, failed >= 3 ? 'Three proposals failed to reach agreement' : `${by} suggested another time`);
-    save('shipments.json',shipments);
-    events = failed >= 3 ? [{step:0,kind:'staff',detail:'Delivery time needs staff review after three failed proposals'}]
-      : [messageEvent(by === 'customer' ? s.driver : s.customerId, `New delivery time: ${time}. Please accept or suggest another time.`)];
-  } else if (action === 'time_accept') {
-    if (!['offered','time_agreement'].includes(s.status) || !s.agreement) throw new Error('No active time proposal');
-    const by = input.role;
-    if (!['customer','driver'].includes(by) || input.actorId !== (by === 'customer' ? s.customerId : s.driver)) throw new Error('Invalid participant');
-    futureTime(s.agreement.time); checkDriverTime(shipments,id,s.driver,s.agreement.time);
-    if (by === 'customer' ? s.agreement.customerAccepted : s.agreement.driverAccepted) throw new Error('Waiting for the other participant');
-    if (by === 'customer') s.agreement.customerAccepted = true; else s.agreement.driverAccepted = true;
-    if (s.agreement.customerAccepted && s.agreement.driverAccepted) {
-      save('shipments.json',shipments);
-      return performAction({action:'driver',id,answer:'accept',agreed:true});
-    }
-    changeShipment(s,{status:'time_agreement'},`${by} accepted the proposed time`); save('shipments.json',shipments);
-    events = [messageEvent(by === 'customer' ? s.driver : s.customerId, `Please confirm delivery time: ${s.agreement.time}`)];
-  } else if (action === 'staff_time') {
-    if (s.status !== 'time_problem') throw new Error('Shipment is not in time problems');
-    const time = futureTime(answer), drivers = load('drivers.json');
-    const driver = drivers.find((d: any) => d.id === input.driverId && (d.free || d.id === s.driver) && d.maxKg >= s.kg);
-    if (!driver) throw new Error('Choose an available suitable driver');
-    checkDriverTime(shipments,id,driver.id,time);
-    const old = drivers.find((d: any) => d.id === s.driver);
-    if (old && old.id !== driver.id) old.free = true;
-    driver.free = false; save('drivers.json',drivers);
-    s.driver = driver.id; proposeTime(s,time,'staff');
-    changeShipment(s,{status:'time_agreement',offerExpiresAt:new Date(Date.now()+offerDurations().offer).toISOString()},'Staff proposed a new delivery time'); save('shipments.json',shipments);
-    events = [messageEvent(s.customerId,`Please confirm delivery time: ${time}`),messageEvent(s.driver,`Please confirm delivery time: ${time}`)];
-  } else if (action === 'driver') {
-    if (!['offered','time_agreement'].includes(s.status) || !['accept','reject'].includes(answer)) throw new Error('No pending driver offer');
-    if (answer === 'accept' && s.agreement && (!input.agreed || !s.agreement.customerAccepted || !s.agreement.driverAccepted))
-      throw new Error('Both participants must accept the same time');
-    const drivers = load('drivers.json');
-    const driver = drivers.find((d: any) => d.id === s.driver);
-    if (!driver) throw new Error('Driver not found');
-    if (answer === 'accept') {
-      const customer = load('customers.json').find((c: any) => c.id === s.customerId);
-      if (!customer?.phone || !driver.phone) throw new Error('Contact details missing. Staff review required.');
-      changeShipment(s, { status: 'assigned' }, 'Driver accepted; contact details exchanged');
-      events = [
-        messageEvent(s.customerId, `Lambarka rarka: ${id}\nDarawalka: ${driver.name}\nTelefoon: ${driver.phone}\nGaari: ${driver.vehicle ?? '—'} · ${driver.plate ?? '—'}\nWaqtiga: ${s.agreement?.time ?? s.deliveryTime ?? '—'}`),
-        messageEvent(driver.id, `Lambarka rarka: ${id}\nMacmiilka: ${customer.name}\nTelefoon: ${customer.phone}\nGoobta: ${customer.area}\nAlaabta: ${s.item} · ${s.kg} kg\nWaqtiga: ${s.agreement?.time ?? s.deliveryTime ?? '—'}`),
-        ...issueOfficeCode(s),
-      ];
-    } else {
-      driver.free = true;
-      (s.rejectedDrivers ??= []).push(driver.id);
-      if (s.agreement) s.agreement.driverAccepted = false;
-      changeShipment(s, { status: 'delivery', driver: null }, 'Driver rejected; looking for another driver');
-    }
-    save('drivers.json', drivers);
-    save('shipments.json', shipments);
-    if (answer === 'reject') events = offerDriver(id);
+    if (isPickup(s) || s.status !== 'assigned' || !s.driver || s.officePickupCode) throw new Error('Office code cannot be issued');
+    events = issueOfficeCode(s, shipments); save('shipments.json', shipments);
   } else throw new Error('Unknown action');
   recordActivity(id, action, events, action === 'reply' ? message.trim() :
-    ['staff_question','customer_chat','driver_chat','choice','confirm_delivery'].includes(action) ? answer?.trim() : undefined);
+    ['staff_question','customer_chat','driver_chat','choice','combine_choice','driver_price','accept_offer','another_driver','delivery_time'].includes(action) && typeof answer === 'string'
+      ? (action === 'driver_price' ? String(s.deliveryPrice ?? answer) : answer.trim()) : undefined);
+  // A different shipment may have freed a driver while this shipment was waiting.
+  checkDriverOffers();
   return events;
 }

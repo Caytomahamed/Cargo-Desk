@@ -18,8 +18,15 @@ export function newShipment(rows: any[], data: Record<string, unknown>) {
   while (rows.some(s => shipmentKey(s) === 'S' + n)) n++;
   const now = new Date().toISOString();
   const status = 'expected';
+  const shipmentFee = Number(data.shipment_fee ?? data.fee ?? 0);
+  const deliveryFee = Number(data.delivery_fee ?? 0);
+  const fulfillment = data.fulfillment === 'pickup' ? 'pickup' : 'delivery';
+  // Delivery is already paid. Pickup keeps its office payment step for the shipment fee.
+  const paid = fulfillment === 'delivery';
   return { ...data, id: 'S' + n, status, ready: false, createdAt: now, statusSince: now,
-    history: [{ time: now, reason: 'Staff added the shipment', changes: { status, locationId: data.locationId, arrivalDate: data.arrivalDate } }] };
+    fulfillment, shipment_fee: shipmentFee, delivery_fee: deliveryFee, fee: shipmentFee,
+    shipment_fee_paid: paid, delivery_fee_paid: paid, paid,
+    history: [{ time: now, reason: 'Staff added the shipment', changes: { status, locationId: data.locationId, arrivalDate: data.arrivalDate, fulfillment, shipment_fee: shipmentFee, delivery_fee: deliveryFee } }] };
 }
 
 export function shipmentStage(s: any, locations: any[]) {

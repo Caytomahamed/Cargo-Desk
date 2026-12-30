@@ -10,13 +10,8 @@ export function futureTime(value: unknown): string {
 // Reserve a one-hour window for each agreed or pending job.
 export function checkDriverTime(rows: any[], id: string, driver: string, time: string) {
   const start = Date.parse(time), hour = 3600000;
-  if (rows.some(s => shipmentKey(s) !== id && s.driver === driver && s.agreement?.time &&
-    ['offered','time_agreement','assigned','picked_up'].includes(s.status) &&
-    start < Date.parse(s.agreement.time) + hour && Date.parse(s.agreement.time) < start + hour))
+  if (rows.some(s => shipmentKey(s) !== id && s.driver === driver &&
+    ['offered','delivery_time','assigned','picked_up'].includes(s.status) &&
+    s.deliveryTime && start < Date.parse(s.deliveryTime) + hour && Date.parse(s.deliveryTime) < start + hour))
     throw new Error('Driver already has a job at that time');
 }
-
-export function proposeTime(s: any, time: string, by: 'customer'|'driver'|'staff', failed = 0) {
-  s.agreement = {time, proposedBy:by, customerAccepted:by === 'customer', driverAccepted:by === 'driver', failed};
-}
-

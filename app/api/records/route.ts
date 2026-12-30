@@ -47,11 +47,23 @@ export async function POST(request: Request) {
     strings[field] = data[field].trim();
   }
   const values: Record<string,number> = {};
-  for (const field of kind === 'customers' ? ['kg','fee'] : ['maxKg','price']) {
-    const n = data[field];
-    if (typeof n !== 'number' || !Number.isFinite(n) || (field.toLowerCase().includes('kg') ? n <= 0 : n < 0))
-      return Response.json({ error: 'Invalid ' + field }, { status: 400 });
-    values[field] = n;
+  if (kind === 'customers') {
+    const shipmentFee = data.shipment_fee ?? data.fee;
+    const deliveryFee = data.delivery_fee ?? 0;
+    const fulfillment = data.fulfillment ?? 'delivery';
+    for (const [field, n, allowZero] of [['kg', data.kg, false], ['shipment_fee', shipmentFee, true], ['delivery_fee', deliveryFee, true]] as const) {
+      if (typeof n !== 'number' || !Number.isFinite(n) || (allowZero ? n < 0 : n <= 0))
+        return Response.json({ error: 'Invalid ' + field }, { status: 400 });
+    }
+    if (!['delivery', 'pickup'].includes(fulfillment))
+      return Response.json({ error: 'Choose delivery or pickup fulfillment' }, { status: 400 });
+    values.kg = data.kg; values.shipment_fee = shipmentFee; values.delivery_fee = deliveryFee; values.fee = shipmentFee;
+    strings.fulfillment = fulfillment;
+  } else {
+    const n = data.maxKg;
+    if (typeof n !== 'number' || !Number.isFinite(n) || n <= 0)
+      return Response.json({ error: 'Invalid maxKg' }, { status: 400 });
+    values.maxKg = n;
   }
   const rows = load(kind + '.json');
   if (kind === 'customers' && (typeof data.arrivalDate !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(data.arrivalDate) ||
@@ -63,8 +75,9 @@ export async function POST(request: Request) {
   const id = prefix + n;
   if (kind === 'customers') {
     const shipments = load('shipments.json');
-    rows.push({ id, ...strings });
-    shipments.push(newShipment(shipments, { customerId: id, ...values, item: strings.item, arrivalDate: data.arrivalDate, locationId: data.locationId }));
+    const { fulfillment, ...customerFields } = strings;
+    rows.push({ id, ...customerFields });
+    shipments.push(newShipment(shipments, { customerId: id, ...values, fulfillment, item: strings.item, arrivalDate: data.arrivalDate, locationId: data.locationId }));
     save('customers.json', rows);
     save('shipments.json', shipments);
   } else {
